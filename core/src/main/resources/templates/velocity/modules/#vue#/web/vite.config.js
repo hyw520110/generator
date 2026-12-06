@@ -99,6 +99,22 @@ export default defineConfig(({ mode }) => {
           target: apiBaseUrl,
           changeOrigin: true,
           rewrite: (path) => path.replace(/^\/api/, '')
+        },
+        '/druid': {
+          target: apiBaseUrl,
+          changeOrigin: true
+        },
+        '/swagger-ui': {
+          target: apiBaseUrl,
+          changeOrigin: true
+        },
+        '/v3/api-docs': {
+          target: apiBaseUrl,
+          changeOrigin: true
+        },
+        '/doc.html': {
+          target: apiBaseUrl,
+          changeOrigin: true
         }
       }
     }

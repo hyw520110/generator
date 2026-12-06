@@ -1,6 +1,59 @@
 import T from 'ant-design-vue/es/table/Table'
 import get from 'lodash.get'
+import dayjs from 'dayjs'
 import { SettingOutlined } from '@ant-design/icons-vue'
+import './index.less'
+
+const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
+const ISO_DATE_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}/
+const TIME_PATTERN = /^\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?$/
+
+function getTemporalType (value, column = {}) {
+  const valueType = column.valueType
+  if (['date', 'dateTime', 'time'].includes(valueType)) return valueType
+
+  const fieldName = String(column.dataIndex || '')
+  if (/(?:dateTime|timestamp|createdAt|updatedAt|deletedAt|startedAt|endedAt|Time)$/i.test(fieldName)) {
+    return 'dateTime'
+  }
+  if (/(?:Date|Day)$/i.test(fieldName)) return 'date'
+
+  if (typeof value === 'string') {
+    if (ISO_DATE_TIME_PATTERN.test(value)) return 'dateTime'
+    if (ISO_DATE_PATTERN.test(value)) return 'date'
+    if (TIME_PATTERN.test(value)) return 'time'
+  }
+  return null
+}
+
+function formatTableCell (value, column) {
+  if (value === null || value === undefined || value === '') return value
+
+  const temporalType = getTemporalType(value, column)
+  if (!temporalType) return value
+
+  if (temporalType === 'date' && /^\d{4}-\d{2}-\d{2}/.test(String(value))) {
+    return String(value).slice(0, 10)
+  }
+  if (temporalType === 'time' && TIME_PATTERN.test(String(value))) {
+    return String(value).slice(0, 8)
+  }
+
+  const parsed = dayjs(value)
+  if (!parsed.isValid()) return value
+  if (temporalType === 'date') return parsed.format('YYYY-MM-DD')
+  if (temporalType === 'time') return parsed.format('HH:mm:ss')
+  return parsed.format('YYYY-MM-DD HH:mm:ss')
+}
+
+function getEnumFilters (title) {
+  if (!title || typeof title !== 'string') return null
+  const matched = title.match(/[（(]([^()（）]+)[)）]/)
+  if (!matched) return null
+  const values = matched[1].split(/[,，]/).map(value => value.trim()).filter(Boolean)
+  if (values.length < 2 || values.some(value => !/^[A-Z][A-Z0-9_-]*$/.test(value))) return null
+  return values.map(value => ({ text: value, value }))
+}
 
 export default {
   components: {
@@ -68,7 +121,7 @@ export default {
     },
     showPagination: {
       type: [String, Boolean],
-      default: 'auto'
+      default: true
     },
     /**
      * enable page URI mode
@@ -126,14 +179,42 @@ export default {
     this.localPagination = ['auto', true].includes(this.showPagination) && Object.assign({}, this.localPagination, {
       current: localPageNum,
       pageSize: this.pageSize,
-      showSizeChanger: this.showSizeChanger
+      showSizeChanger: this.showSizeChanger,
+      showQuickJumper: true,
+      showTotal: total => '共 ' + total + ' 条',
+      hideOnSinglePage: this.showPagination === 'auto'
     }) || false
     this.needTotalList = this.initTotalList(this.columns)
     // 初始化可见列
     this.initVisibleColumns()
     this.loadData()
   },
+  mounted () {
+    this.syncSorterTooltips()
+  },
+  updated () {
+    this.syncSorterTooltips()
+  },
   methods: {
+    /**
+     * Ant Design Vue 4.1 的排序提示会覆盖整个表头。这里关闭原生提示，
+     * 仅在排序图标自身的悬浮区域显示下一步操作，避免与完整标题提示重叠。
+     */
+    syncSorterTooltips () {
+      this.$nextTick(() => {
+        if (!this.$el) return
+        this.$el.querySelectorAll('.ant-table-column-sorter').forEach(sorter => {
+          let tooltip = '点击升序'
+          if (sorter.querySelector('.ant-table-column-sorter-up.active')) {
+            tooltip = '点击降序'
+          } else if (sorter.querySelector('.ant-table-column-sorter-down.active')) {
+            tooltip = '取消排序'
+          }
+          sorter.setAttribute('data-sort-tooltip', tooltip)
+          sorter.setAttribute('aria-label', tooltip)
+        })
+      })
+    },
     /**
      * 初始化可见列
      */
@@ -181,6 +262,16 @@ export default {
      */
     loadData (pagination, filters, sorter) {
       this.localLoading = true
+      const normalizedFilters = Object.keys(filters || {}).reduce((result, key) => {
+        const value = filters[key]
+        if (Array.isArray(value)) {
+          if (value.length === 1) result[key] = value[0]
+          if (value.length > 1) result[key] = value.join(',')
+        } else if (value !== null && value !== undefined && value !== '') {
+          result[key] = value
+        }
+        return result
+      }, {})
       const parameter = Object.assign({
         pageNum: (pagination && pagination.current) ||
           this.showPagination && this.localPagination.current || this.pageNum,
@@ -193,7 +284,7 @@ export default {
       (sorter && sorter.order && {
         sortOrder: sorter.order
       }) || {}, {
-        ...filters
+        ...normalizedFilters
       }
       )
       const result = this.data(parameter)
@@ -205,6 +296,9 @@ export default {
             current: r.current, // 返回结果中的当前分页数
             total: r.total, // 返回结果中的总记录数
             showSizeChanger: this.showSizeChanger,
+            showQuickJumper: true,
+            showTotal: total => '共 ' + total + ' 条',
+            hideOnSinglePage: this.showPagination === 'auto',
             pageSize: (pagination && pagination.pageSize) ||
               this.localPagination.pageSize
           }) || false
@@ -218,9 +312,7 @@ export default {
           // 这里用于判断接口是否有返回 r.totalCount 且 this.showPagination = true 且 pageNo 和 pageSize 存在 且 totalCount 小于等于 pageNo * pageSize 的大小
           // 当情况满足时，表示数据不满足分页大小，关闭 table 分页功能
           try {
-            if ((['auto', true].includes(this.showPagination) && r.total <= (r.current * this.localPagination.pageSize))) {
-              this.localPagination.hideOnSinglePage = true
-            }
+            this.localPagination.hideOnSinglePage = this.showPagination === 'auto'
           } catch (e) {
             this.localPagination = false
           }
@@ -364,8 +456,10 @@ export default {
       const colonIndex = title.indexOf(':')
       const cnColonIndex = title.indexOf('\uFF1A')
       const cnCommaIndex = title.indexOf('\uFF0C')
+      const parenthesisIndex = title.indexOf('(')
+      const cnParenthesisIndex = title.indexOf('\uFF08')
       // 取所有分隔符中最早出现的位置
-      const validIndices = [colonIndex, cnColonIndex, cnCommaIndex].filter(i => i >= 0)
+      const validIndices = [colonIndex, cnColonIndex, cnCommaIndex, parenthesisIndex, cnParenthesisIndex].filter(i => i >= 0)
       if (validIndices.length === 0) return { title }
       const splitIndex = Math.min(...validIndices)
       if (splitIndex > 0) {
@@ -380,16 +474,18 @@ export default {
     // 处理列配置
     const processedColumns = this.visibleColumns.filter(col => col.visible).map(col => {
       const columnConfig = { ...col }
+      const originalTitle = col.fullTitle || col.title
       // 处理表头标题：检测冒号或逗号，截断显示
-      if (col.title && typeof col.title === 'string') {
-        const { title: shortTitle, fullTitle } = getShortTitle(col.title)
+      if (originalTitle && typeof originalTitle === 'string') {
+        const { title: shortTitle, fullTitle } = getShortTitle(originalTitle)
         if (fullTitle) {
-          // 有分隔符，使用 tooltip 显示完整标题
-          columnConfig.title = () => (
-            <a-tooltip title={fullTitle} placement="top">
-              {shortTitle}
-            </a-tooltip>
-          )
+          columnConfig.title = shortTitle
+          columnConfig.fullTitle = fullTitle
+        }
+        const enumFilters = getEnumFilters(originalTitle)
+        if (enumFilters && !columnConfig.filters) {
+          columnConfig.filters = enumFilters
+          columnConfig.filterMultiple = false
         }
       }
       // 添加文本省略和最大宽度
@@ -410,12 +506,31 @@ export default {
     if (this.scroll && !props.scroll) {
       props.scroll = this.scroll
     }
+    // 完整标题由 headerCell tooltip 展示；排序图标提示由 syncSorterTooltips 独立处理。
+    props.showSorterTooltip = false
 
     // 准备 v-slots，透传所有插槽
     const vSlots = {}
     Object.keys(this.$slots).forEach(key => {
       vSlots[key] = this.$slots[key]
     })
+    // Ant Design Vue 会规范化列对象，导致 fullTitle 等扩展字段在 headerCell 中丢失。
+    // 按 dataIndex 还原为处理后的列，确保标题 tooltip 只绑定标题文字区域。
+    if (this.$slots.headerCell) {
+      const headerCell = this.$slots.headerCell
+      vSlots.headerCell = slotProps => {
+        const column = processedColumns.find(item => item.dataIndex === slotProps.column?.dataIndex) || slotProps.column
+        return headerCell({ ...slotProps, column })
+      }
+    }
+    // 仅格式化传给单元格插槽的展示值，record 仍保留后端原始值。
+    if (this.$slots.bodyCell) {
+      const bodyCell = this.$slots.bodyCell
+      vSlots.bodyCell = slotProps => bodyCell({
+        ...slotProps,
+        text: formatTableCell(slotProps.text, slotProps.column)
+      })
+    }
 
     const table = (
       <a-table {...props} columns={processedColumns} v-slots={vSlots} onChange={this.loadData} />

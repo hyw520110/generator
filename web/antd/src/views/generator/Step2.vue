@@ -444,6 +444,12 @@ export default {
 
           const globalComps = global.components || []
 
+          // 服务端 platformId 的优先级高于 javaVersion，页面必须展示真实配置，
+          // 避免默认按钮显示 Java 21、实际仍沿用历史 Java 17 档位。
+          if (global.javaVersion) {
+            formState.javaVersion = String(global.javaVersion)
+          }
+
           // 设置视图
           formState.view = globalComps.includes('VUE') ? 'VUE' : (globalComps.includes('THYMELEAF') ? 'THYMELEAF' : 'VUE')
 

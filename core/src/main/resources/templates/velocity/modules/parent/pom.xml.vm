@@ -261,6 +261,13 @@
 	            <artifactId>${mybatis_plus_starter_artifact}</artifactId>
 	            <version>${mybatis.plus.version}</version>
 		    </dependency>
+#if($mybatis_plus_jsqlparser_artifact && $mybatis_plus_jsqlparser_artifact != "")
+			<dependency>
+				<groupId>com.baomidou</groupId>
+				<artifactId>${mybatis_plus_jsqlparser_artifact}</artifactId>
+				<version>${mybatis.plus.version}</version>
+			</dependency>
+#end
 #end
 #end
 		</dependencies>

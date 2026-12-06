@@ -76,7 +76,7 @@
 					"resourcePerms": "${table.lowercaseBeanName!}:view",
 					"resourceType": "M",
 					"resourceUri": "/${table.lowercaseBeanName!}",
-					"resourceView": "${table.beanName!?cap_first}/${table.beanName!}List",
+					"resourceView": "${table.beanName!}/${table.beanName!}List",
 					"sort": 0
 			 }<#if table?has_next>,</#if></#list>],
 			"parentResourceId": 1,
@@ -110,7 +110,7 @@
 				"resourceKey": "api_doc",
 				"resourceLevel": 2,
 				"resourceName": "接口文档",
-				"resourceRedirect": "/doc.html",
+				"resourceRedirect": "<#if SWAGGER2?? && SWAGGER2>/doc.html<#else>/swagger-ui/index.html</#if>",
 				"resourceType": "M",
 				"resourceUri": "/api/doc",
 				"resourceView": "IframeView",

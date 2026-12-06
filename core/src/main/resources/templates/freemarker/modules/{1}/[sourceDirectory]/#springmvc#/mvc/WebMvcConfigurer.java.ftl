@@ -29,7 +29,6 @@ import org.springframework.web.filter.FormContentFilter;
 import org.springframework.web.servlet.config.annotation.CorsRegistry;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
-import org.springframework.web.servlet.config.annotation.WebMvcConfigurationSupport;
 
 import com.alibaba.fastjson.serializer.NameFilter;
 import com.alibaba.fastjson.serializer.SerializeConfig;
@@ -49,7 +48,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import ${interceptorPackage!}.ContextInterceptor;
 
 @Configuration
-public class WebMvcConfigurer extends org.springframework.web.servlet.config.annotation.WebMvcConfigurationSupport {
+public class WebMvcConfigurer implements org.springframework.web.servlet.config.annotation.WebMvcConfigurer {
 	
 	private static final Logger logger = LoggerFactory.getLogger(WebMvcConfigurer.class);
 	
@@ -62,7 +61,6 @@ public class WebMvcConfigurer extends org.springframework.web.servlet.config.ann
 	@Override
 	public void addInterceptors(InterceptorRegistry registry) {
 		registry.addInterceptor(contextInterceptor).addPathPatterns("/**").excludePathPatterns("/favicon.ico","/webjars/**","/swagger-resources/**");
-		super.addInterceptors(registry);
 	}
 	@Override
 	public void addResourceHandlers(ResourceHandlerRegistry registry) {

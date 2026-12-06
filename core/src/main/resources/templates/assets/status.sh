@@ -8,6 +8,7 @@ set -euo pipefail
 # --- 全局变量定义 ---
 readonly CURRENT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SERVICES_BASE_DIR="${SERVICES_BASE_DIR:-$HOME/webapps}"
+DEFAULT_SERVICE_SCOPE=""
 
 # --- 颜色定义 ---
 readonly COLOR_RESET=$'\033[0m'
@@ -27,6 +28,30 @@ SORT_BY="index"  # index, status, start_time, duration
 FILTER_STATUS=""  # running, stopped, or empty for all
 SHOW_DETAILS=false
 WATCH_INTERVAL=""  # --watch 模式刷新间隔（秒）
+
+init_default_scope() {
+    # status.sh 同时存在于部署根目录和各服务 bin 目录：
+    # - ~/webapps/status.sh：默认查看全部服务
+    # - ~/webapps/<service>/bin/status.sh：无参数时默认只查看当前服务
+    if [ "$#" -ne 0 ]; then
+        return
+    fi
+
+    local current_base
+    current_base=$(basename "$CURRENT_DIR")
+    if [ "$current_base" != "bin" ]; then
+        return
+    fi
+
+    local service_dir
+    service_dir="$(cd "$CURRENT_DIR/.." && pwd)"
+    if [ ! -d "$service_dir/lib" ] && [ ! -f "$service_dir/$(basename "$service_dir").pid" ]; then
+        return
+    fi
+
+    SERVICES_BASE_DIR="$(cd "$service_dir/.." && pwd)"
+    DEFAULT_SERVICE_SCOPE="$(basename "$service_dir")"
+}
 
 show_help() {
     cat << EOF
@@ -74,6 +99,8 @@ get_dependency_file() {
         echo "$CURRENT_DIR/.service-order.conf"
     elif [ -f "${CURRENT_DIR%/*}/.service-order.conf" ]; then
         echo "${CURRENT_DIR%/*}/.service-order.conf"
+    elif [ -n "$DEFAULT_SERVICE_SCOPE" ] && [ -f "$SERVICES_BASE_DIR/.service-order.conf" ]; then
+        echo "$SERVICES_BASE_DIR/.service-order.conf"
     fi
 }
 
@@ -136,7 +163,7 @@ get_service_list() {
                     service_array+=("$service_name")
                 fi
             fi
-        done < <(ps -eo pid,lstart,cmd | grep java | grep "$SERVICES_BASE_DIR" | grep -v grep | sort -k2,3 -k4,5n -k6,6n -k7,7n -k8,8n)
+        done < <(ps -eo pid,lstart,command | grep java | grep "$SERVICES_BASE_DIR" | grep -v grep | sort -k2,3 -k4,5n -k6,6n -k7,7n -k8,8n)
 
         # 如果没有从进程获取到服务，尝试更通用的Java进程识别
         if [ ${#service_array[@]} -eq 0 ]; then
@@ -159,7 +186,7 @@ get_service_list() {
                     fi
                 elif [[ "$command" =~ .*Application ]]; then
                     # 如果没有jar文件名，尝试从其他方式提取服务名
-                    local service_name="java_app_$(echo "$command" | md5sum | cut -c1-8)"
+                    local service_name="java_app_$(echo "$command" | { md5sum 2>/dev/null || md5 -r; } | cut -c1-8)"
                     local exists=false
                     for existing_service in "${service_array[@]}"; do
                         if [[ "$existing_service" == "$service_name" ]]; then
@@ -171,7 +198,7 @@ get_service_list() {
                         service_array+=("$service_name")
                     fi
                 fi
-            done < <(ps -eo pid,lstart,cmd | grep java | grep -v grep | sort -k2,3 -k4,5n -k6,6n -k7,7n -k8,8n)
+            done < <(ps -eo pid,lstart,command | grep java | grep -v grep | sort -k2,3 -k4,5n -k6,6n -k7,7n -k8,8n)
         fi
     else
         # 服务基础目录存在，列出目录中的所有服务
@@ -396,6 +423,29 @@ get_memory_usage() {
     fi
 }
 
+parse_memory_to_mb() {
+    local value="$1"
+    case "$value" in
+        *GB)
+            local number="${value%GB}"
+            echo "$((number * 1024))"
+            ;;
+        *MB)
+            echo "${value%MB}"
+            ;;
+        *KB)
+            local number="${value%KB}"
+            echo "$((number / 1024))"
+            ;;
+        *B)
+            echo 0
+            ;;
+        *)
+            echo "${value:-0}"
+            ;;
+    esac
+}
+
 # 错误退出函数
 die() {
     log_error "$*"
@@ -404,27 +454,22 @@ die() {
 
 # 获取应用PID（PID 文件优先，进程名匹配备选）
 get_pid() {
-    local service_name=$1
-    local service_dir="${SERVICES_BASE_DIR}/${service_name}"
-    local pid_file="${service_dir}/${service_name}.pid"
-    
-    if [ -f "$pid_file" ]; then
-        local pid
-        pid=$(cat "$pid_file")
-        # 验证PID是否仍然有效
-        if kill -0 "$pid" 2>/dev/null; then
-            echo "$pid"
-            return
-        else
-            # PID文件存在但进程不存在，删除PID文件
-            rm -f "$pid_file"
+    local service_name="$1" pid command_line state
+    local directory="$SERVICES_BASE_DIR/$service_name"
+    if [ -d "$directory" ]; then directory=$(cd "$directory" && pwd -P); fi
+    local candidates=""
+    if [ -f "$directory/$service_name.pid" ]; then candidates=$(cat "$directory/$service_name.pid"); fi
+    candidates="$candidates"$'\n'"$(pgrep -f java 2>/dev/null || true)"
+    local java_pattern='(^|[ /])java([[:space:]]|$)'
+    while IFS= read -r pid; do
+        [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || continue
+        command_line=$(ps -p "$pid" -o command= 2>/dev/null || true)
+        state=$(ps -p "$pid" -o stat= 2>/dev/null || true)
+        if [[ -n "$state" && "$state" != *Z* && "$command_line" == *"$directory/"* && "$command_line" =~ $java_pattern ]]; then
+            printf '%s\n' "$pid"; return 0
         fi
-    fi
-    
-    # 备选：通过进程命令行匹配（支持 nohup / systemd / 无 PID 文件场景）
-    if command -v pgrep >/dev/null 2>&1; then
-        pgrep -f "java.*${service_name}" 2>/dev/null | head -n1
-    fi
+    done <<< "$candidates"
+    return 0
 }
 
 # 获取应用监听的端口
@@ -732,6 +777,10 @@ list_services() {
     # 去重并保留顺序
     read -ra unique_services <<< "$(unique_array "${all_services[@]+"${all_services[@]}"}")"
 
+    if [ -n "$DEFAULT_SERVICE_SCOPE" ]; then
+        unique_services=("$DEFAULT_SERVICE_SCOPE")
+    fi
+
     # 应用过滤
     if [ -n "$FILTER_STATUS" ]; then
         read -ra unique_services <<< "$(filter_services "${unique_services[@]+"${unique_services[@]}"}")"
@@ -949,9 +998,9 @@ list_services() {
             local mem=$(get_memory_usage "$service_pid")
             # 提取数值（去掉单位）
             local cpu_val=$(echo "$cpu" | sed 's/%$//')
-            local mem_val=$(echo "$mem" | sed 's/MB$\|GB$\|KB$\|B$//')
+            local mem_val=$(parse_memory_to_mb "$mem")
             [ -n "$cpu_val" ] && total_cpu=$(echo "$total_cpu + $cpu_val" | bc -l 2>/dev/null || echo "$total_cpu")
-            [ -n "$mem_val" ] && total_mem=$(echo "$total_mem + $mem_val" | bc -l 2>/dev/null || echo "$total_mem")
+            [ -n "$mem_val" ] && total_mem=$((total_mem + mem_val))
         else
             stopped_count=$((stopped_count + 1))
         fi
@@ -1001,9 +1050,47 @@ parse_service_list() {
     echo "${resolved_services[@]}"
 }
 
-# 批量启动服务
+service_command_descendants() {
+    local parent="$1" child
+    while IFS= read -r child; do
+        [[ "$child" =~ ^[0-9]+$ ]] || continue
+        service_command_descendants "$child"
+        printf '%s\n' "$child"
+    done < <(pgrep -P "$parent" 2>/dev/null || true)
+}
+
+# 限制本次启停命令；超时只清理该命令创建的进程树。
+run_service_with_timeout() {
+    local seconds="$1"; shift
+    "$@" &
+    local worker=$! deadline=$((SECONDS + seconds)) child index worker_started
+    worker_started=$(ps -p "$worker" -o lstart= 2>/dev/null || true)
+    local children=() child_started=()
+    while kill -0 "$worker" 2>/dev/null; do
+        if (( SECONDS >= deadline )); then
+            while IFS= read -r child; do
+                children+=("$child")
+                child_started+=("$(ps -p "$child" -o lstart= 2>/dev/null || true)")
+            done < <(service_command_descendants "$worker")
+            kill -TERM "$worker" ${children[@]+"${children[@]}"} 2>/dev/null || true
+            sleep 1
+            for ((index=0; index<${#children[@]}; index++)); do
+                child="${children[$index]}"
+                # 同时核对启动时间，避免给已经复用的 PID 发信号。
+                if [[ -n "${child_started[$index]}" && "$(ps -p "$child" -o lstart= 2>/dev/null || true)" == "${child_started[$index]}" ]]; then kill -KILL "$child" 2>/dev/null || true; fi
+            done
+            if [[ -n "$worker_started" && "$(ps -p "$worker" -o lstart= 2>/dev/null || true)" == "$worker_started" ]]; then kill -KILL "$worker" 2>/dev/null || true; fi
+            wait "$worker" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.2
+    done
+    if wait "$worker"; then return 0; else return $?; fi
+}
+
 start_services() {
     local services_to_start=("$@")
+    local failed=0
     
     log_info "开始批量启动服务: ${services_to_start[*]}"
     
@@ -1012,27 +1099,32 @@ start_services() {
         
         if [ ! -d "$service_dir" ]; then
             log_error "服务目录不存在: $service_dir"
+            failed=1
             continue
         fi
         
         local start_script="${service_dir}/bin/start.sh"
         if [ ! -f "$start_script" ]; then
             log_error "启动脚本不存在: $start_script"
+            failed=1
             continue
         fi
         
         log_info "启动服务: $service"
-        if timeout 120 "$start_script"; then
+        if run_service_with_timeout 120 "$start_script"; then
             log_info "服务 $service 启动命令已发送"
         else
             log_error "服务 $service 启动失败或超时（120s）"
+            failed=1
         fi
     done
+    return "$failed"
 }
 
 # 批量停止服务
 stop_services() {
     local services_to_stop=("$@")
+    local failed=0
     
     log_info "开始批量停止服务: ${services_to_stop[*]}"
     
@@ -1079,20 +1171,25 @@ stop_services() {
         local stop_script="${service_dir}/bin/stop.sh"
         if [ ! -f "$stop_script" ]; then
             log_error "停止脚本不存在: $stop_script"
+            failed=1
             continue
         fi
         
         log_info "停止服务: $service"
-        if timeout 60 "$stop_script"; then
+        if run_service_with_timeout 120 "$stop_script"; then
             log_info "服务 $service 停止命令已发送"
         else
-            log_error "服务 $service 停止失败或超时（60s）"
+            log_error "服务 $service 停止失败或超时（120s）"
+            failed=1
         fi
     done
+    return "$failed"
 }
 
 # 主函数
 main() {
+    init_default_scope "$@"
+
     # 参数解析
     local services_base_dir="$SERVICES_BASE_DIR"
     local command="list"
@@ -1126,8 +1223,10 @@ main() {
                 shift
                 ;;
             --watch|-w)
-                WATCH_INTERVAL="${2:-2}"
-                [[ "$1" == "-w" || "$1" == "--watch" ]] && { shift; [[ "$1" =~ ^[0-9]+$ ]] && { WATCH_INTERVAL="$1"; shift; }; }
+                WATCH_INTERVAL=2
+                shift
+                if [[ $# -gt 0 && "$1" =~ ^[0-9]+$ ]]; then WATCH_INTERVAL="$1"; shift; fi
+                [[ "$WATCH_INTERVAL" =~ ^[1-9][0-9]*$ ]] || die '刷新间隔必须为正整数'
                 ;;
             -h|--help)
                 show_help

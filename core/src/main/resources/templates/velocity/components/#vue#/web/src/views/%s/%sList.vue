@@ -58,7 +58,7 @@
       :alert="options.alert"
       :rowSelection="options.rowSelection"
       :rowKey="getRecordKey"
-      showPagination="auto"
+      :show-pagination="true"
     >
       <template #headerCell="{ column }">
         <a-tooltip v-if="column.fullTitle" :title="column.fullTitle" placement="top">
@@ -128,21 +128,34 @@ export default {
       const colonIndex = comment.indexOf(':')
       const cnColonIndex = comment.indexOf('\uFF1A')
       const cnCommaIndex = comment.indexOf('\uFF0C')
-      const validIndices = [colonIndex, cnColonIndex, cnCommaIndex].filter(i => i >= 0)
+      const parenthesisIndex = comment.indexOf('(')
+      const cnParenthesisIndex = comment.indexOf('\uFF08')
+      const validIndices = [colonIndex, cnColonIndex, cnCommaIndex, parenthesisIndex, cnParenthesisIndex].filter(i => i >= 0)
       if (validIndices.length === 0) return comment
       const splitIndex = Math.min(...validIndices)
       return splitIndex > 0 ? comment.substring(0, splitIndex).trim() : comment
     }
 
+    const getEnumFilters = (comment) => {
+      if (!comment) return null
+      const matched = String(comment).match(/[（(]([^()（）]+)[)）]/)
+      if (!matched) return null
+      const values = matched[1].split(/[,，]/).map(value => value.trim()).filter(Boolean)
+      if (values.length < 2 || values.some(value => !/^[A-Z][A-Z0-9_-]*$/.test(value))) return null
+      return values.map(value => ({ text: value, value }))
+    }
+
     const createColumn = (comment, dataIndex, options = {}) => {
       const title = getHeaderTitle(comment)
       const fullTitle = title !== comment ? comment : null
+      const enumFilters = getEnumFilters(comment)
       return {
         title,
         dataIndex,
         ellipsis: true,
         sorter: true,
         ...(fullTitle && { fullTitle }),
+        ...(enumFilters && { filters: enumFilters, filterMultiple: false }),
         ...options
       }
     }

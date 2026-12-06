@@ -15,10 +15,14 @@ NETWORK_PREFERRED="${NETWORK_PREFERRED:-eth0}"
 # --- 全局变量定义 ---
 # 优先级：环境变量 > 配置文件 > 默认值
 readonly CURRENT_DIR="$(cd "$(dirname "$0")" && pwd)"
-readonly BASE_DIR="${CURRENT_DIR%/*}"
+if [ "$(basename "$CURRENT_DIR")" = "bin" ]; then
+    readonly BASE_DIR="${CURRENT_DIR%/*}"
+else
+    readonly BASE_DIR="$CURRENT_DIR"
+fi
 readonly SERVICES_BASE_DIR="${SERVICES_BASE_DIR:-$HOME/webapps}"
 readonly APP_NAME="$(basename "${BASE_DIR}")"
-readonly LOG_DIR="$HOME/logs"
+readonly LOG_DIR="${LOG_DIR:-${BASE_DIR}/logs}"
 readonly LOG_FILE="${LOG_DIR}/${APP_NAME}.log"
 readonly PID_FILE="${BASE_DIR}/${APP_NAME}.pid"
 readonly DEFAULT_STARTUP_TIMEOUT="${DEFAULT_STARTUP_TIMEOUT:-30}"
@@ -76,7 +80,7 @@ APP_MODE=""
 # 端口排除模式（默认排除以222开头的5位端口，即22200-22299）
 PORT_EXCLUDE_PATTERN="${PORT_EXCLUDE_PATTERN:-^222[0-9]{2}$}"
 # 日志检测关键词，优先级：环境变量 > 配置文件 > 默认值
-success_keywords="${SUCCESS_KEYWORDS:-Started .*Application in|Tomcat started on port|Application startup completed|Started .*Application[.]kt|Netty started on port|已启动|应用已启动|服务已启动|Application running|started successfully|服务已运行}"
+success_keywords="${SUCCESS_KEYWORDS:-Started .* in|Tomcat started on port|Undertow started on port|Application startup completed|Started .*Application[.]kt|Netty started on port|已启动|启动完成|应用已启动|服务已启动|Application running|started successfully|服务已运行}"
 error_keywords="${ERROR_KEYWORDS:-Failed to start|Error starting ApplicationContext|Application startup failed|java[.]lang[.]OutOfMemoryError|Caused by:.*Exception|BindException|BeanCreationException|failed to load|Injection of autowired dependencies failed|UnsatisfiedDependencyException}"
 # 通用日志函数
 log_message() {
@@ -268,7 +272,11 @@ setup_directories() {
 
 # 根据工作目录检测进程（更精确）
 check_process_by_workdir() {
-    local pid=$(ps -ef 2>/dev/null | grep java | grep "$BASE_DIR" | grep -v grep | awk '{print $2}' | head -n 1)
+    local pid
+    pid=$(ps -ef 2>/dev/null | grep java | grep "$BASE_DIR/target/classes" | grep -v grep | grep -v "mvnd-daemon" | awk '{print $2}' | head -n 1)
+    if [ -z "$pid" ]; then
+        pid=$(ps -ef 2>/dev/null | grep java | grep "$BASE_DIR" | grep -v grep | grep -v "mvnd-daemon" | grep -v "plexus.classworlds" | awk '{print $2}' | head -n 1)
+    fi
     if [ -n "$pid" ]; then
         echo "$pid"
         return 0
@@ -538,13 +546,22 @@ get_process_port() {
         return
     fi
 
+    if command -v lsof >/dev/null 2>&1; then
+        ports=$(lsof -Pan -p "$pid" -iTCP -sTCP:LISTEN 2>/dev/null | awk '
+            NR > 1 {
+                name = $NF
+                sub(/.*:/, "", name)
+                if (name ~ /^[0-9]+$/) print name
+            }' | sort -u | tr '\n' ' ' | sed 's/ $//')
+    fi
+
     # 优先使用ss命令，更现代高效
-    if command -v ss >/dev/null 2>&1; then
+    if [ -z "$ports" ] && command -v ss >/dev/null 2>&1; then
         ports=$(ss -tlpn | grep "pid=$pid" | awk '{print $4}' | sed 's/.*://' | sort -u | tr '\n' ' ' | sed 's/ $//')
     fi
 
     # 如果ss命令不可用，则回退到netstat
-    if [ -z "$ports" ] && command -v netstat >/dev/null 2>&1; then
+    if [ -z "$ports" ] && [ "$(get_os_type)" != "Darwin" ] && command -v netstat >/dev/null 2>&1; then
         ports=$(netstat -tlpn | grep "$pid/java" | awk '{print $4}' | sed 's/.*://' | sort -u | tr '\n' ' ' | sed 's/ $//')
     fi
 
@@ -584,11 +601,15 @@ check_port_listening() {
         fi
 
         local port_ok=false
-        if command -v ss >/dev/null 2>&1; then
+        if command -v lsof >/dev/null 2>&1; then
+            if lsof -Pan -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+                port_ok=true
+            fi
+        elif command -v ss >/dev/null 2>&1; then
             if ss -tln | grep -q ":${port} "; then
                 port_ok=true
             fi
-        elif command -v netstat >/dev/null 2>&1; then
+        elif [ "$(get_os_type)" != "Darwin" ] && command -v netstat >/dev/null 2>&1; then
             if netstat -tln | grep -q ":${port} "; then
                 port_ok=true
             fi
@@ -699,6 +720,14 @@ check_startup_status() {
 
     local elapsed=0
     while [ "$elapsed" -lt "$timeout" ]; do
+        local detected_pid
+        if detected_pid=$(check_process_by_workdir); then
+            if [ -n "$detected_pid" ] && [ "$detected_pid" != "$pid" ]; then
+                pid="$detected_pid"
+                echo "$pid" > "$PID_FILE"
+            fi
+        fi
+
         if [ "$show_logs" = false ]; then
             show_progress "$elapsed" "正在启动 $APP_NAME..."
         fi
@@ -721,12 +750,8 @@ check_startup_status() {
                 echo -n "$new_content"
             fi
 
-            # 使用awk同时根据时间戳和关键字过滤，通过预处理时间戳格式使其可比较
-            local start_date_time="${start_ts%+*}"  # 去掉时区信息
-            local start_date_time_clean="${start_date_time//T/ }"  # 将T替换为空格，形成 "YYYY-MM-DD HH:MM:SS" 格式
-            local success_line=$(echo "$new_content" | awk -v start_dt="$start_date_time_clean" -v keywords="$success_keywords" '
-                BEGIN { split(start_dt, s, " "); sd = s[1]; st = s[2]; }
-                $0 ~ keywords && ($1 > sd || ($1 == sd && substr($2, 1, 8) > st)) { print $0; exit; }')
+            local success_line
+            success_line=$(echo "$new_content" | awk -v keywords="$success_keywords" '$0 ~ keywords { print $0; exit; }')
             
             if [ -n "$success_line" ]; then
                 if [ "$show_logs" = false ]; then
@@ -751,13 +776,8 @@ check_startup_status() {
                 fi
             fi
 
-            # 使用awk同时根据时间戳和关键字过滤，通过预处理时间戳格式使其可比较
-            local start_date_time="${start_ts%+*}"  # 去掉时区信息
-            local start_date_time_clean="${start_date_time//T/ }"  # 将T替换为空格，形成 "YYYY-MM-DD HH:MM:SS" 格式
             local error_line
-            error_line=$(echo "$new_content" | awk -v start_dt="$start_date_time_clean" -v keywords="$error_keywords" '
-                BEGIN { split(start_dt, s, " "); sd = s[1]; st = s[2]; }
-                $0 ~ keywords && ($1 > sd || ($1 == sd && substr($2, 1, 8) > st)) { print $0; exit; }')
+            error_line=$(echo "$new_content" | awk -v keywords="$error_keywords" '$0 ~ keywords { print $0; exit; }')
             
             if [ -n "$error_line" ]; then
                 if [ "$show_logs" = false ]; then
@@ -778,6 +798,14 @@ check_startup_status() {
     if [ "$show_logs" = false ]; then echo >&2; fi 
     log_warn "服务 $APP_NAME 启动日志监听超时 (${timeout}秒)！" >&2
     log_info "将进行最终状态检查 (进程和端口)..." >&2
+
+    local detected_pid
+    if detected_pid=$(check_process_by_workdir); then
+        if [ -n "$detected_pid" ]; then
+            pid="$detected_pid"
+            echo "$pid" > "$PID_FILE"
+        fi
+    fi
 
     # 超时后进行最终检查
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -1019,10 +1047,8 @@ main() {
         log_info "使用命令行指定的服务基础目录: $SERVICES_BASE_DIR"
     fi
     
-    # 开发模式下默认前台启动（除非显式指定 -d 参数，这里没有 -d 参数）
     if [ "$APP_MODE" = "dev" ] && [ "$console_mode" = false ]; then
-        log_info "开发模式默认启用控制台模式（前台启动）"
-        console_mode=true
+        log_info "开发模式默认后台启动；如需前台输出请使用 -c/--console"
     fi
     
     export LOG_CONTEXT="$context_lines"

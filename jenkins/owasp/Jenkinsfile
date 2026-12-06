@@ -1,0 +1,88 @@
+// 项目内独立依赖检查任务；不默认加载项目漏洞豁免，不自动上传报告。
+def notifier = null
+pipeline {
+    agent any
+    options { timestamps(); disableConcurrentBuilds(); timeout(time: 90, unit: 'MINUTES') }
+    parameters {
+        string(name: 'jenkins_dir', defaultValue: 'jenkins', description: '项目 Jenkins 配套目录')
+        string(name: 'dependency_check_version', defaultValue: '13.0.0', description: '明确的 Dependency-Check 插件版本')
+        string(name: 'data_directory', defaultValue: '', description: '留空使用用户缓存目录')
+        string(name: 'fail_build_on_cvss', defaultValue: '7', description: '失败阈值 0—10')
+        string(name: 'nvd_credentials_id', defaultValue: '', description: '可选 NVD API Key 的 Secret Text 凭据 ID')
+        booleanParam(name: 'build_project', defaultValue: true, description: '先调用项目 package.sh 构建；项目应自行配置仓库依赖')
+        booleanParam(name: 'publish_dependency_track', defaultValue: false, description: '显式启用 SBOM 上传')
+        string(name: 'dependency_track_url', defaultValue: '', description: '启用上传时指定 HTTPS 服务地址')
+        string(name: 'dependency_track_project', defaultValue: '', description: 'Dependency-Track 项目名称')
+        string(name: 'dependency_track_version', defaultValue: 'main', description: '项目版本')
+        string(name: 'dependency_track_credentials_id', defaultValue: '', description: '上传 API Key 凭据 ID')
+        choice(name: 'feishu_notify_policy', choices: ['failure_only', 'failure_or_unstable', 'always', 'disabled'], description: '可选通知')
+        string(name: 'feishu_webhook_credentials_id', defaultValue: '', description: 'Webhook 凭据 ID')
+        string(name: 'feishu_secret_credentials_id', defaultValue: '', description: '签名凭据 ID')
+    }
+    environment {
+        CI_HELPER_DIR = "${params.jenkins_dir}"
+        CI_DC_VERSION = "${params.dependency_check_version}"
+        CI_DC_CVSS = "${params.fail_build_on_cvss}"
+        CI_DC_CACHE = "${params.data_directory}"
+    }
+    stages {
+        stage('准备') {
+            steps {
+                checkout scm
+                script {
+                    if (!(params.jenkins_dir ==~ /[A-Za-z0-9_.\/-]+/) || params.jenkins_dir.startsWith('/') || params.jenkins_dir.tokenize('/').contains('..')) error '配套目录无效'
+                    notifier = load("${params.jenkins_dir}/feishu.groovy").call(env, params)
+                }
+            }
+        }
+        stage('构建与 SBOM') {
+            steps {
+                script { if (params.build_project) sh 'bash ./package.sh' }
+                sh 'mvn -B -ntp org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom -Dflatten.skip=true'
+            }
+        }
+        stage('依赖检查') {
+            steps {
+                script {
+                    def checkDependencies = {
+                        sh '''#!/usr/bin/env bash
+set +x
+set -euo pipefail
+args=(--project-dir "$WORKSPACE" --scan --version "$CI_DC_VERSION" --cvss "$CI_DC_CVSS" --suppressions "$WORKSPACE/$CI_HELPER_DIR/owasp/dependency-check-suppressions.xml" --output-dir "$WORKSPACE/target/dependency-check")
+[[ -z "$CI_DC_CACHE" ]] || args+=(--data-dir "$CI_DC_CACHE")
+bash "$CI_HELPER_DIR/ci/preload_nvd_data.sh" "${args[@]}"
+'''
+                    }
+                    if (params.nvd_credentials_id?.trim()) {
+                        withCredentials([string(credentialsId: params.nvd_credentials_id, variable: 'NVD_API_KEY')]) { checkDependencies() }
+                    } else { checkDependencies() }
+                }
+            }
+            post { always { archiveArtifacts artifacts: 'target/dependency-check/**,target/bom.*', allowEmptyArchive: true } }
+        }
+        stage('上传 SBOM') {
+            when { expression { params.publish_dependency_track } }
+            steps {
+                script {
+                    if (!params.dependency_track_url?.startsWith('https://') || !params.dependency_track_project?.trim() || !params.dependency_track_credentials_id?.trim()) error '上传必须配置 HTTPS 服务、项目名称和凭据'
+                }
+                withEnv(["CI_DT_URL=${params.dependency_track_url}", "CI_DT_PROJECT=${params.dependency_track_project}", "CI_DT_VERSION=${params.dependency_track_version}"]) {
+                    withCredentials([string(credentialsId: params.dependency_track_credentials_id, variable: 'CI_DT_KEY')]) {
+                        sh '''#!/usr/bin/env bash
+set +x
+set -euo pipefail
+test -f target/bom.xml
+python3 "$CI_HELPER_DIR/ci/upload_sbom.py"
+'''
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            archiveArtifacts artifacts: 'target/bom.*,target/dependency-check/**', allowEmptyArchive: true
+            script { if (notifier != null) { try { notifier(currentBuild.currentResult) } catch (Exception ignored) { echo '通知失败，保留原构建结果' } } }
+        }
+    }
+}

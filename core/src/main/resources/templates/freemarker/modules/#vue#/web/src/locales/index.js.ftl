@@ -7,10 +7,14 @@ const storage = storageModule.default || storageModule
 
 // default lang
 import enUS from './lang/en-US.js'
+import zhCN from './lang/zh-CN.js'
 
-export const defaultLang = 'en-US'
+export const defaultLang = 'zh-CN'
 
 const messages = {
+  'zh-CN': {
+    ...zhCN
+  },
   'en-US': {
     ...enUS
   }

@@ -11,12 +11,13 @@ public class OAuth2ResourceServerConfig {
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         http
+            .headers(headers -> headers.frameOptions(frameOptions -> frameOptions.sameOrigin()))
             .authorizeHttpRequests(authorize -> {
                 <#if springBootMajor?? && springBootMajor != "2">
-                authorize.requestMatchers("/public/**").permitAll()
+                authorize.requestMatchers("/public/**", "/druid/**", "/doc.html", "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").permitAll()
                     .anyRequest().authenticated();
                 <#else>
-                authorize.antMatchers("/public/**").permitAll()
+                authorize.antMatchers("/public/**", "/druid/**", "/doc.html", "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").permitAll()
                     .anyRequest().authenticated();
                 </#if>
             })

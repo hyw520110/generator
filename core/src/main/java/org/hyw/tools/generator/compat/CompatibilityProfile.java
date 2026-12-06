@@ -41,6 +41,19 @@ public class CompatibilityProfile {
 			return;
 		}
 		System.out.println("[CompatibilityProfile] mergeFrom: child.id=" + child.getId() + " into parent.id=" + this.id);
+		// 合并结果代表子档位。继承只复用父档位未覆盖的配置，不能保留父档位的身份，
+		// 否则 java21-boot3 extends java17-boot3 会被错误解析回 Java 17。
+		if (child.java != 0) {
+			this.java = child.java;
+		}
+		if (child.id != null) {
+			this.id = child.id;
+		}
+		if (child.name != null) {
+			this.name = child.name;
+		}
+		this.parent = child.parent;
+		this.defaultProfile = child.defaultProfile;
 		if (child.templateFamily != null) {
 			System.out.println("[CompatibilityProfile] mergeFrom: child.templateFamily='" + child.templateFamily + "' → override parent.templateFamily='" + this.templateFamily + "'");
 			this.templateFamily = child.templateFamily;

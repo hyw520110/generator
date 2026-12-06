@@ -11,6 +11,9 @@
 # =============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+APP_NAME="$(basename "$SCRIPT_DIR")"
+PID_FILE="$SCRIPT_DIR/${APP_NAME}.pid"
+LEGACY_PID_FILE="$SCRIPT_DIR/logs/backend.pid"
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -147,17 +150,20 @@ find_pid_by_port() {
 stop_backend() {
     local PID=""
     
-    # 优先从 PID 文件读取
-    if [ -f "$SCRIPT_DIR/logs/backend.pid" ]; then
-        PID=$(cat "$SCRIPT_DIR/logs/backend.pid")
-        if [ -n "$PID" ]; then
-            local cmdline=$(ps -p $PID -o command= 2>/dev/null)
-            if [ -z "$cmdline" ] || ! echo "$cmdline" | grep -q "$SCRIPT_DIR"; then
-                PID=""
-                rm -f "$SCRIPT_DIR/logs/backend.pid"
+    # 优先从 PID 文件读取，兼容旧版 logs/backend.pid
+    for pid_file in "$PID_FILE" "$LEGACY_PID_FILE"; do
+        if [ -f "$pid_file" ]; then
+            PID=$(cat "$pid_file")
+            if [ -n "$PID" ]; then
+                local cmdline=$(ps -p $PID -o command= 2>/dev/null)
+                if [ -n "$cmdline" ] && echo "$cmdline" | grep -q "$SCRIPT_DIR"; then
+                    break
+                fi
             fi
+            PID=""
+            rm -f "$pid_file"
         fi
-    fi
+    done
     
     # 方法2：根据脚本目录查找 Java 进程（最精确的方式）
     if [ -z "$PID" ]; then
@@ -222,7 +228,7 @@ stop_backend() {
     if ! ps -p $PID > /dev/null 2>&1; then
         printf "\n"
         echo_info "后端服务已成功停止。"
-        rm -f "$SCRIPT_DIR/logs/backend.pid"
+        rm -f "$PID_FILE" "$LEGACY_PID_FILE"
     fi
 }
 

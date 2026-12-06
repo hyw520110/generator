@@ -15,7 +15,6 @@
 
 		<!-- 统一版本管理 -->
 		<spring-boot.version>2.7.18</spring-boot.version>
-		<slf4j.version>1.7.36</slf4j.version>
 		<velocity.version>2.3</velocity.version>
 		<snakeyaml.version>2.2</snakeyaml.version>
 		<lombok.version>1.18.44</lombok.version>
@@ -67,12 +66,7 @@
 				<version>1.0.0-SNAPSHOT</version>
 			</dependency>
 			
-			<!-- 日志门面接口 -->
-			<dependency>
-				<groupId>org.slf4j</groupId>
-				<artifactId>slf4j-api</artifactId>
-				<version>${slf4j.version}</version>
-			</dependency>
+			<!-- 日志版本由当前 Spring Boot BOM 统一管理，保持门面与实现兼容。 -->
 			<!-- 模板引擎 -->
 			<dependency>
 				<groupId>org.apache.velocity</groupId>

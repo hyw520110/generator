@@ -4,16 +4,11 @@
     :src="url"
     frameborder="0"
     width="100%"
-    height="800px"
+    :style="{ height }"
     scrolling="auto"></iframe>
 </template>
 
 <script>
-
-// 从环境变量获取后端服务器地址
-const apiHost = import.meta.env.VITE_API_HOST || 'localhost'
-const apiPort = import.meta.env.VITE_API_PORT || '8082'
-const baseHost = `http://${apiHost}:${apiPort}`
 
 export default {
   name: 'IframeView',
@@ -39,10 +34,7 @@ export default {
     goUrl () {
       let url = this.$route.meta.url
       if (url !== null && url !== undefined) {
-        // 如果是相对路径，拼接后端服务器地址
-        if (url.startsWith('/')) {
-          url = baseHost + url
-        }
+        // 相对工具地址由 Vite/Nginx 同源反向代理，避免浏览器阻止 iframe。
         this.url = url
       }
     }

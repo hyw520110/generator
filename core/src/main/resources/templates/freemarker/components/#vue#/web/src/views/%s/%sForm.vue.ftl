@@ -12,7 +12,7 @@
 <#list table.fields as field>
 <#if !field.isPrimarykey()>
         <a-form-item
-          label="${field.comment?default(field.name)}"
+          label="${(field.comment!field.name)?html}"
           name="${field.propertyName}"
         >
 <#assign javaType = field.fieldType.type?lower_case>
@@ -22,11 +22,11 @@
 <#elseif javaType?contains("date") || javaType?contains("time")>
           <a-date-picker v-model:value="formState.${field.propertyName}" value-format="YYYY-MM-DD HH:mm:ss" style="width: 100%" />
 <#elseif javaType == "integer" || javaType == "int" || javaType == "long" || javaType == "java.lang.long" || javaType == "short" || javaType == "double" || javaType == "float" || javaType == "bigdecimal">
-          <a-input-number v-model:value="formState.${field.propertyName}" style="width: 100%" placeholder="请输入${field.comment?default(field.name)}" />
+          <a-input-number v-model:value="formState.${field.propertyName}" style="width: 100%" placeholder="请输入${(field.comment!field.name)?html}" />
 <#elseif dbType?contains("text") || dbType?contains("clob") || field.comment?default("")?length gt 20>
-          <a-textarea v-model:value="formState.${field.propertyName}" :rows="4" placeholder="请输入${field.comment?default(field.name)}" />
+          <a-textarea v-model:value="formState.${field.propertyName}" :rows="4" placeholder="请输入${(field.comment!field.name)?html}" />
 <#else>
-          <a-input v-model:value="formState.${field.propertyName}" placeholder="请输入${field.comment?default(field.name)}" />
+          <a-input v-model:value="formState.${field.propertyName}" placeholder="请输入${(field.comment!field.name)?html}" />
 </#if>
         </a-form-item>
 </#if>
@@ -62,7 +62,7 @@ export default {
     const formRules = {
 <#list table.fields as field>
 <#if !field.isPrimarykey()>
-      ${field.propertyName}: [{ required: <#if field.isNullAble()>false<#else>true</#if>, message: '请输入${field.comment?default(field.name)}', trigger: 'blur' }]<#if field?has_next>,</#if>
+      ${field.propertyName}: [{ required: <#if field.isNullAble()>false<#else>true</#if>, message: '请输入${(field.comment!field.name)?js_string}', trigger: 'blur' }]<#if field?has_next>,</#if>
 </#if>
 </#list>
     }

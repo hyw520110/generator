@@ -1,0 +1,36 @@
+.table-wrapper {
+  .ant-table-column-sorter[data-sort-tooltip] {
+    position: relative;
+  }
+
+  .ant-table-column-sorter[data-sort-tooltip]:hover::before,
+  .ant-table-column-sorter[data-sort-tooltip]:hover::after {
+    position: absolute;
+    z-index: 1070;
+    left: 50%;
+    pointer-events: none;
+  }
+
+  .ant-table-column-sorter[data-sort-tooltip]:hover::before {
+    bottom: calc(100% + 3px);
+    width: 0;
+    height: 0;
+    content: '';
+    transform: translateX(-50%);
+    border: 5px solid transparent;
+    border-top-color: rgba(0, 0, 0, 0.85);
+  }
+
+  .ant-table-column-sorter[data-sort-tooltip]:hover::after {
+    bottom: calc(100% + 13px);
+    padding: 6px 8px;
+    color: rgba(255, 255, 255, 0.85);
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: nowrap;
+    content: attr(data-sort-tooltip);
+    background: rgba(0, 0, 0, 0.85);
+    border-radius: 6px;
+    transform: translateX(-50%);
+  }
+}

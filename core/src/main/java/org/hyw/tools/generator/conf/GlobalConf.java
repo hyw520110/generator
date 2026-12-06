@@ -243,7 +243,13 @@ public class GlobalConf extends BaseBean {
 		if (outputDir.contains("..") || outputDir.contains("~")) {
 			throw new IllegalArgumentException("输出目录包含非法字符: " + outputDir);
 		}
+		String oldDerivedProjectName = deriveProjectName(this.outputDir);
+		boolean projectNameFollowsOutputDir = StringUtils.isBlank(projectName)
+				|| StringUtils.equals(projectName, oldDerivedProjectName);
 		this.outputDir = outputDir;
+		if (projectNameFollowsOutputDir) {
+			this.projectName = null;
+		}
 	}
 
 	/**
@@ -257,18 +263,26 @@ public class GlobalConf extends BaseBean {
 	public String getProjectName() {
 		if (StringUtils.isBlank(projectName)) {
 			// 如果没有显式设置 projectName，则默认使用输出目录名（去除临时后缀）
-			File file = new File(outputDir);
-			String name = file.getName();
-			if (name.contains(".tmp.")) {
-				name = name.substring(0, name.indexOf(".tmp."));
-			}
-			return name;
+			return deriveProjectName(outputDir);
 		}
 		return projectName;
 	}
 
 	public void setProjectName(String projectName) {
 		this.projectName = projectName;
+	}
+
+	boolean hasExplicitProjectName() {
+		return StringUtils.isNotBlank(projectName);
+	}
+
+	private String deriveProjectName(String outputDir) {
+		File file = new File(StringUtils.defaultString(outputDir));
+		String name = file.getName();
+		if (name.contains(".tmp.")) {
+			name = name.substring(0, name.indexOf(".tmp."));
+		}
+		return name;
 	}
 
 	public boolean isDelOutputDir() {

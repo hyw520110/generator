@@ -6,7 +6,7 @@
 <#list table.fields as field>
 <#if field?index < 3 && !field.sensitive>
           <a-col :md="8" :sm="24">
-            <a-form-item label="${field.comment?default(field.name)}">
+            <a-form-item label="${(field.comment!field.name)?html}">
               <a-input v-model:value="queryParam.${field.propertyName}" placeholder="" />
             </a-form-item>
           </a-col>
@@ -56,7 +56,7 @@
       :alert="options.alert"
       :rowSelection="options.rowSelection"
       :rowKey="getRecordKey"
-      showPagination="auto"
+      :show-pagination="true"
     >
       <!-- 自定义表头：实现冒号前文本显示，tooltip 显示完整文本 -->
       <template #headerCell="{ column }">
@@ -133,11 +133,22 @@ export default {
       const colonIndex = comment.indexOf(':')
       const cnColonIndex = comment.indexOf('\uFF1A')
       const cnCommaIndex = comment.indexOf('\uFF0C')
+      const parenthesisIndex = comment.indexOf('(')
+      const cnParenthesisIndex = comment.indexOf('\uFF08')
       // 取所有分隔符中最早出现的位置
-      const validIndices = [colonIndex, cnColonIndex, cnCommaIndex].filter(i => i >= 0)
+      const validIndices = [colonIndex, cnColonIndex, cnCommaIndex, parenthesisIndex, cnParenthesisIndex].filter(i => i >= 0)
       if (validIndices.length === 0) return comment
       const splitIndex = Math.min(...validIndices)
       return splitIndex > 0 ? comment.substring(0, splitIndex).trim() : comment
+    }
+
+    const getEnumFilters = (comment) => {
+      if (!comment) return null
+      const matched = String(comment).match(/[（(]([^()（）]+)[)）]/)
+      if (!matched) return null
+      const values = matched[1].split(/[,，]/).map(value => value.trim()).filter(Boolean)
+      if (values.length < 2 || values.some(value => !/^[A-Z][A-Z0-9_-]*$/.test(value))) return null
+      return values.map(value => ({ text: value, value }))
     }
 
     /**
@@ -151,12 +162,14 @@ export default {
       const title = getHeaderTitle(comment)
       // 如果截取后的标题与原文不同，说明有冒号，需要 tooltip
       const fullTitle = title !== comment ? comment : null
+      const enumFilters = getEnumFilters(comment)
       return {
         title,
         dataIndex,
         ellipsis: true,
         sorter: true,
         ...(fullTitle && { fullTitle }),
+        ...(enumFilters && { filters: enumFilters, filterMultiple: false }),
         ...options
       }
     }

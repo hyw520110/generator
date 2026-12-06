@@ -1,5 +1,12 @@
 #!/bin/bash
 
+# 独立运行时提示（正常由 start.sh source 调用）
+if [ -z "${CURRENT_DIR:-}" ] || [ -z "${APP_NAME:-}" ]; then
+    echo "skywalking-agent.sh 是库脚本，由 start.sh source 调用，不应独立执行" >&2
+    echo "用法: 在 start.sh 中 source 本文件，或直接运行 start.sh" >&2
+    exit 1
+fi
+
 # SkyWalking Java Agent discovery, download, and per-application preparation.
 # This file is sourced by start.sh and relies on start.sh variables/log helpers.
 
@@ -40,7 +47,7 @@ resolve_latest_skywalking_agent_version() {
     local index=""
     local latest_version=""
 
-    for index_url in "${index_urls[@]}"; do
+    for index_url in ${index_urls[@]+"${index_urls[@]}"}; do
         if command -v curl >/dev/null 2>&1; then
             index=$(curl -fsSL --connect-timeout 5 --max-time 15 "$index_url" 2>/dev/null || true)
         elif command -v wget >/dev/null 2>&1; then
@@ -120,7 +127,7 @@ find_skywalking_agent_archive() {
         "$agent_root/$archive_name"
     )
 
-    for candidate in "${candidates[@]}"; do
+    for candidate in ${candidates[@]+"${candidates[@]}"}; do
         if is_valid_skywalking_agent_archive "$candidate"; then
             if [ "$candidate" != "$download_archive" ]; then
                 mkdir -p "$download_dir" 2>/dev/null || true
@@ -145,14 +152,12 @@ find_adl_downloader() {
         candidates+=("$(command -v adl)")
     fi
 
-	    if [ "${#candidates[@]}" -gt 0 ]; then
-	        for candidate in "${candidates[@]}"; do
-	            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-	                echo "$candidate"
-	                return 0
-	            fi
-	        done
-	    fi
+    for candidate in ${candidates[@]+"${candidates[@]}"}; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
 
     return 1
 }
@@ -181,13 +186,13 @@ download_skywalking_archive() {
         log_info "使用 adl 下载 SkyWalking Java Agent: $adl_bin"
         if ADL_MAX_RETRIES_SMALL="${SKYWALKING_AGENT_ADL_MAX_RETRIES:-1}" \
             ADL_MAX_RETRIES_LARGE="${SKYWALKING_AGENT_ADL_MAX_RETRIES:-1}" \
-            "$adl_bin" "$primary_url" "$download_dir" "$archive_name" "${mirrors[@]}"; then
+            "$adl_bin" "$primary_url" "$download_dir" "$archive_name" ${mirrors[@]+"${mirrors[@]}"}; then
             return 0
         fi
         log_warn "adl 下载失败，回退到 curl/wget"
     fi
 
-    for download_url in "${download_urls[@]}"; do
+    for download_url in ${download_urls[@]+"${download_urls[@]}"}; do
         log_info "下载地址: $download_url"
         rm -f "$archive_file"
 
@@ -240,12 +245,12 @@ find_skywalking_agent_jar() {
         local extra_dir=""
         local extra_dirs=()
         IFS=':' read -r -a extra_dirs <<< "$SKYWALKING_AGENT_SEARCH_DIRS"
-        for extra_dir in "${extra_dirs[@]}"; do
+        for extra_dir in ${extra_dirs[@]+"${extra_dirs[@]}"}; do
             [ -n "$extra_dir" ] && search_dirs+=("$extra_dir")
         done
     fi
 
-    for dir in "${search_dirs[@]}"; do
+    for dir in ${search_dirs[@]+"${search_dirs[@]}"}; do
         if [ -d "$dir" ]; then
             agent_jar=$(find "$dir" -maxdepth 6 -path '*/skywalking-agent/skywalking-agent.jar' -type f -print 2>/dev/null | head -n 1)
             if [ -z "$agent_jar" ]; then
@@ -257,6 +262,64 @@ find_skywalking_agent_jar() {
                 echo "$agent_jar"
                 return 0
             fi
+        fi
+    done
+
+    return 1
+}
+
+normalize_skywalking_backend() {
+    local backend="$1"
+
+    backend="${backend#grpc://}"
+    backend="${backend#http://}"
+    backend="${backend#https://}"
+    backend="${backend%%/*}"
+
+    if [[ "$backend" != *:* ]]; then
+        backend="${backend}:11800"
+    fi
+
+    echo "$backend"
+}
+
+is_skywalking_backend_reachable() {
+    local backend
+    backend=$(normalize_skywalking_backend "$1")
+    local host="${backend%:*}"
+    local port="${backend##*:}"
+
+    [ -n "$host" ] || return 1
+    [[ "$port" =~ ^[0-9]+$ ]] || return 1
+
+    if command -v nc >/dev/null 2>&1; then
+        nc -z -G 2 "$host" "$port" >/dev/null 2>&1 && return 0
+        nc -z -w 2 "$host" "$port" >/dev/null 2>&1 && return 0
+    fi
+
+    return 1
+}
+
+resolve_skywalking_backend_service() {
+    local candidate=""
+    candidate="${SW_AGENT_COLLECTOR_BACKEND_SERVICES:-${SKYWALKING_BACKEND_SERVICES:-}}"
+    if [ -n "$candidate" ]; then
+        local validated="${candidate//\[/}"
+        validated="${validated//\]/}"
+        [[ "$validated" =~ ^[A-Za-z0-9_.:,-]+$ ]] || { log_warn 'SkyWalking 后端地址格式无效'; return 1; }
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local candidates=(
+        "skywalking-server:11800"
+        "localhost:11800"
+        "127.0.0.1:11800"
+    )
+
+    for candidate in ${candidates[@]+"${candidates[@]}"}; do
+        if is_skywalking_backend_reachable "$candidate"; then
+            echo "$candidate"
+            return 0
         fi
     done
 
@@ -321,7 +384,7 @@ download_skywalking_agent() {
         fi
 
         log_info "未发现 SkyWalking Java Agent，开始下载版本 $version"
-        if ! download_skywalking_archive "$archive_file" "${download_urls[@]}"; then
+        if ! download_skywalking_archive "$archive_file" ${download_urls[@]+"${download_urls[@]}"}; then
             log_warn "SkyWalking Java Agent 下载失败"
             return 1
         fi
@@ -401,6 +464,7 @@ prepare_app_skywalking_agent() {
         touch "$app_agent_dir/config/agent.config"
     fi
     upsert_skywalking_agent_config "agent.service_name" "\$\{SW_AGENT_NAME:$APP_NAME\}" "$app_agent_dir/config/agent.config"
+    upsert_skywalking_agent_config "collector.backend_service" "\$\{SW_AGENT_COLLECTOR_BACKEND_SERVICES:${SW_AGENT_COLLECTOR_BACKEND_SERVICES:-}\}" "$app_agent_dir/config/agent.config"
     upsert_skywalking_agent_config "logging.level" "\$\{SW_LOGGING_LEVEL:${SKYWALKING_AGENT_LOG_LEVEL:-WARN}\}" "$app_agent_dir/config/agent.config"
     upsert_skywalking_agent_config "logging.output" "\$\{SW_LOGGING_OUTPUT:${SKYWALKING_AGENT_LOG_OUTPUT:-FILE}\}" "$app_agent_dir/config/agent.config"
 
@@ -409,9 +473,24 @@ prepare_app_skywalking_agent() {
 
 configure_skywalking_jvm_opts() {
     local jvm_opts="$1"
+    case "${SKYWALKING_ENABLED:-auto}" in
+        false|0|off) echo "$jvm_opts"; return 0 ;;
+        true|1|on|auto) ;;
+        *) log_warn 'SKYWALKING_ENABLED 只支持 auto/true/false'; echo "$jvm_opts"; return 0 ;;
+    esac
     local skywalking_version=""
     local skywalking_agent_jar=""
     local app_skywalking_agent_jar=""
+    local sw_host=""
+
+    if ! sw_host=$(resolve_skywalking_backend_service); then
+        log_warn "未探测到可用 SkyWalking 后端，跳过 SkyWalking Agent 注入"
+        echo "$jvm_opts"
+        return 0
+    fi
+    log_info "SkyWalking 后端探测通过: $sw_host"
+
+    export SW_AGENT_COLLECTOR_BACKEND_SERVICES="$sw_host"
 
     skywalking_version=$(resolve_skywalking_agent_version)
     skywalking_agent_jar=$(find_skywalking_agent_jar "$skywalking_version" || true)
@@ -421,10 +500,9 @@ configure_skywalking_jvm_opts() {
 
     if [ -n "$skywalking_agent_jar" ]; then
         app_skywalking_agent_jar=$(prepare_app_skywalking_agent "$skywalking_agent_jar")
-        local sw_host="${SW_AGENT_COLLECTOR_BACKEND_SERVICES:-127.0.0.1:11800}"
-        local skywalking_opts="-javaagent:$app_skywalking_agent_jar -Dskywalking.agent.service_name=$APP_NAME -Dskywalking.collector.backend_service=$sw_host"
+        local skywalking_opts="-javaagent:$app_skywalking_agent_jar -Dskywalking.agent.service_name=$APP_NAME -Dskywalking.collector.backend_service=$sw_host -Dlog.skywalking.grpc.level=${SKYWALKING_GRPC_LOG_LEVEL:-OFF}"
         jvm_opts="$jvm_opts $skywalking_opts"
-        log_info "SkyWalking Java Agent 已启用: $app_skywalking_agent_jar"
+        log_info "SkyWalking Java Agent 已启用: ${app_skywalking_agent_jar}，OAP: ${sw_host}"
     else
         log_warn "未启用 SkyWalking Java Agent：未找到且未成功下载版本 $skywalking_version"
     fi

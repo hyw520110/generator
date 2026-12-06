@@ -103,6 +103,12 @@
             <groupId>com.baomidou</groupId>
             <artifactId>${mybatis_plus_starter_artifact}</artifactId>
         </dependency>
+#if($mybatis_plus_jsqlparser_artifact && $mybatis_plus_jsqlparser_artifact != "")
+		<dependency>
+			<groupId>com.baomidou</groupId>
+			<artifactId>${mybatis_plus_jsqlparser_artifact}</artifactId>
+		</dependency>
+#end
     	<!-- mybatis plus generator -->
 		<dependency>
 		    <groupId>com.baomidou</groupId>

@@ -1,0 +1,37 @@
+pipeline {
+    agent any
+    options { timestamps(); disableConcurrentBuilds(); timeout(time: 60, unit: 'MINUTES') }
+    parameters {
+        string(name: 'project_key', defaultValue: '', description: '必填 SonarQube 项目标识')
+        string(name: 'sonar_server', defaultValue: 'SonarQube', description: 'Jenkins SonarQube 服务配置名称')
+        booleanParam(name: 'run_tests', defaultValue: true, description: '执行项目测试')
+    }
+    stages {
+        stage('检出与构建') {
+            steps {
+                checkout scm
+                script {
+                    if (!(params.project_key ==~ /[A-Za-z0-9_.:-]+/)) error '项目标识无效'
+                    sh(params.run_tests ? 'bash ./package.sh --with-tests' : 'bash ./package.sh')
+                }
+            }
+        }
+        stage('分析') {
+            steps {
+                withSonarQubeEnv(params.sonar_server) {
+                    withEnv(["CI_SONAR_PROJECT=${params.project_key}"]) {
+                        sh '''#!/usr/bin/env bash
+set +x
+set -euo pipefail
+mvn -B -ntp sonar:sonar -Dsonar.projectKey="$CI_SONAR_PROJECT" -Dsonar.projectName="$CI_SONAR_PROJECT"
+'''
+                    }
+                }
+            }
+        }
+        stage('质量门禁') {
+            steps { timeout(time: 10, unit: 'MINUTES') { waitForQualityGate abortPipeline: true } }
+        }
+    }
+    post { always { archiveArtifacts artifacts: '**/target/sonar/report-task.txt,logs/build-*', allowEmptyArchive: true } }
+}

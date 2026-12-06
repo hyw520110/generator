@@ -146,7 +146,7 @@ export default {
   computed: {
     rootSubmenuKeys: vm => {
       const keys = []
-      vm.menu.forEach(item => keys.push(item.path))
+      vm.menu.forEach(item => keys.push(vm.getMenuPath(item)))
       return keys
     }
   },
@@ -200,22 +200,25 @@ export default {
       const { hidden } = this.$route.meta
       if (routes.length >= 3 && hidden) {
         routes.pop()
-        this.selectedKeys = [routes[routes.length - 1].path]
+        const activeRoute = routes[routes.length - 1]
+        this.selectedKeys = [activeRoute.meta?.fullPath || activeRoute.path]
       } else {
-        this.selectedKeys = [routes.pop().path]
+        this.selectedKeys = [this.$route.path]
+        routes.pop()
       }
       const openKeys = []
       if (this.mode === 'inline') {
         routes.forEach(item => {
-          openKeys.push(item.path)
+          openKeys.push(item.meta?.fullPath || item.path)
         })
       }
       
       // 默认展开所有有子菜单的菜单项
       this.menu.forEach(item => {
         if (item.children && item.children.length > 0 && item.path) {
-          if (!openKeys.includes(item.path)) {
-            openKeys.push(item.path)
+          const menuPath = this.getMenuPath(item)
+          if (!openKeys.includes(menuPath)) {
+            openKeys.push(menuPath)
           }
         }
       })
@@ -230,9 +233,12 @@ export default {
       }
       return null
     },
+    getMenuPath (menu) {
+      return menu.meta?.fullPath || menu.path
+    },
     renderMenuItem (menu) {
       const target = menu.meta.target || null
-      const href = menu.path
+      const href = this.getMenuPath(menu)
 
       if (menu.children && menu.hideChildrenInMenu) {
         // 把有子菜单的 并且 父菜单是要隐藏子菜单的
@@ -246,7 +252,7 @@ export default {
       // 对于外部链接，使用 a 标签
       if (target) {
         return (
-          <Item {...{ key: menu.path }}>
+          <Item {...{ key: href }}>
             <a href={href} target={target}>
               {this.renderIcon(menu.meta.icon)}
               <span>{menu.meta.title}</span>
@@ -257,8 +263,8 @@ export default {
 
       // 对于内部路由，使用 router-link
       return (
-        <Item {...{ key: menu.path }}>
-          <router-link to={{ name: menu.name }}>
+        <Item {...{ key: href }}>
+          <router-link to={href}>
             {this.renderIcon(menu.meta.icon)}
             <span>{menu.meta.title}</span>
           </router-link>
@@ -280,7 +286,7 @@ export default {
       )
       
       return (
-        <SubMenu key={menu.path} v-slots={{ title: titleSlot }}>
+        <SubMenu key={this.getMenuPath(menu)} v-slots={{ title: titleSlot }}>
           {itemArr}
         </SubMenu>
       )
@@ -337,7 +343,7 @@ export default {
     // 根据路径查找菜单项
     findRouteByPath (path, menus) {
       for (const menu of menus) {
-        if (menu.path === path) {
+        if (this.getMenuPath(menu) === path) {
           return menu
         }
         if (menu.children && menu.children.length > 0) {

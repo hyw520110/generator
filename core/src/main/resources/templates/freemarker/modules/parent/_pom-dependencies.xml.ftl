@@ -204,6 +204,13 @@
 				<artifactId>${mybatis_plus_starter_artifact!'mybatis-plus-spring-boot3-starter'}</artifactId>
 				<version><#noparse>${mybatis.plus.version}</#noparse></version>
 				</dependency>
+	<#if mybatis_plus_jsqlparser_artifact?? && mybatis_plus_jsqlparser_artifact?has_content>
+			<dependency>
+				<groupId>com.baomidou</groupId>
+				<artifactId>${mybatis_plus_jsqlparser_artifact}</artifactId>
+				<version><#noparse>${mybatis.plus.version}</#noparse></version>
+			</dependency>
+	</#if>
 	</#if>
 			</dependencies>
 	</dependencyManagement>

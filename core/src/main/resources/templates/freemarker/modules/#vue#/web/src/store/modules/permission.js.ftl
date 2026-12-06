@@ -97,12 +97,17 @@ export const generator = (routerMap, parentPath = '') => {
       
       if (!routerComponent && resourceView) {
         // Vite 动态导入 - 尝试多种可能的路径格式
+        const resourceKey = item.resourceKey ? item.resourceKey.trim() : null
+        const resourceName = resourceView.split('/').pop()
         const possiblePaths = [
           `/src/views/${r"${resourceView}"}.vue`,
           `/src/views/${r"${resourceView}"}/index.vue`,
           `/src/views/${r"${resourceView.toLowerCase()}"}.vue`,
-          `/src/views/${r"${resourceView.toLowerCase()}"}/index.vue`
-        ]
+          `/src/views/${r"${resourceView.toLowerCase()}"}/index.vue`,
+          resourceKey && `/src/views/${r"${resourceKey}"}/${r"${resourceKey}"}List.vue`,
+          resourceKey && `/src/views/${r"${resourceKey}"}/${r"${resourceName}"}.vue`,
+          resourceKey && `/src/views/${r"${resourceKey}"}/${r"${resourceName}"}List.vue`
+        ].filter(Boolean)
 
         // 直接匹配 - 获取动态导入函数
         let importFn = null
@@ -115,9 +120,11 @@ export const generator = (routerMap, parentPath = '') => {
 
         // 如果没找到，尝试模糊匹配
         if (!importFn) {
-          const resourceViewLower = item.resourceView.toLowerCase()
+          const resourceViewLower = resourceView.toLowerCase()
+          const resourceKeyLower = resourceKey && resourceKey.toLowerCase()
           const key = Object.keys(modules).find(k =>
-            k.toLowerCase().includes(resourceViewLower)
+            k.toLowerCase().includes(resourceViewLower) ||
+            (resourceKeyLower && k.toLowerCase().includes(`/src/views/${r"${resourceKeyLower}"}/`))
           )
           if (key) {
             importFn = modules[key]
@@ -128,7 +135,7 @@ export const generator = (routerMap, parentPath = '') => {
           // 使用 defineAsyncComponent 包装动态组件
           routerComponent = wrapDynamicComponent(importFn)
         } else {
-          console.error(`组件不存在：${r"${item.resourceView}"}`, {
+          console.warn(`跳过不存在组件的菜单：${r"${item.resourceView}"}`, {
             possiblePaths,
             availableModules: Object.keys(modules).filter(k => k.toLowerCase().includes(item.resourceKey?.toLowerCase())).slice(0, 5)
           })
@@ -137,6 +144,14 @@ export const generator = (routerMap, parentPath = '') => {
 
       // 计算完整路径用于重定向和子路由递归
       const fullPath = `${r"${parentPath}"}/${r"${item.resourceUri}"}`.replace(/\/+/g, '/')
+
+      if (!routerComponent) {
+        if (item.childResources && item.childResources.length > 0) {
+          routerComponent = markRaw(RouteView)
+        } else {
+          return null
+        }
+      }
       
       const currentRouter = {
         // 路由地址 动态拼接生成
@@ -150,7 +165,9 @@ export const generator = (routerMap, parentPath = '') => {
           title: item.resourceName,
           icon: item.resourceIcon || undefined,
           permission: item.resourceKey && [ item.resourceKey ] || null,
-          url: item.resourceRedirect || undefined
+          url: item.resourceRedirect || undefined,
+          // 子路由的 path 必须保持相对，但菜单跳转必须使用完整路径
+          fullPath: reURL.test(path) ? path : fullPath
         }
       }
       // 重定向：只有内部相对路径才设置为 redirect
@@ -165,6 +182,7 @@ export const generator = (routerMap, parentPath = '') => {
       }
       return currentRouter
     })
+    .filter(Boolean)
 }
 
 const permission = {

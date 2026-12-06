@@ -95,6 +95,8 @@ public class CompatibilityResolverTest {
 		assertEquals("3.5.16", components.get(Component.MYBATIS).get("mybatis_plus_version"));
 		assertEquals("mybatis-plus-spring-boot4-starter",
 				components.get(Component.MYBATIS).get("mybatis_plus_starter_artifact"));
+		assertEquals("mybatis-plus-jsqlparser",
+				components.get(Component.MYBATIS).get("mybatis_plus_jsqlparser_artifact"));
 		assertEquals("druid-spring-boot-4-starter",
 				components.get(Component.MYBATIS).get("druid_starter_artifact"));
 		assertEquals("4", global.getPlatformVariables().get("springBootMajor"));

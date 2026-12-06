@@ -32,15 +32,16 @@ public class SecurityConfig {
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         http
             .csrf(csrf -> csrf.disable())
+            .headers(headers -> headers.frameOptions(frameOptions -> frameOptions.sameOrigin()))
             .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(auth -> {
                 <#if springBootMajor?? && springBootMajor != "2">
                 auth.requestMatchers("/api/auth/**", "/auth/**").permitAll()
-                    .requestMatchers("/swagger-ui/**", "/v3/api-docs/**").permitAll()
+                    .requestMatchers("/druid/**", "/doc.html", "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").permitAll()
                     .anyRequest().permitAll();
                 <#else>
                 auth.antMatchers("/api/auth/**").permitAll()
-                    .antMatchers("/swagger-ui/**", "/v3/api-docs/**").permitAll()
+                    .antMatchers("/druid/**", "/doc.html", "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").permitAll()
                     .anyRequest().permitAll();
                 </#if>
             });

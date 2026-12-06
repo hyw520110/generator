@@ -68,10 +68,8 @@ router.beforeEach(async (to, from, next) => {
           router.addRoute(route)
         })
 
-        // 获取第一个可用的重定向路径
-        const redirectPath = getFirstAvailablePath(routes)
-
-        // 直接重定向到第一个可用路径
+        // 直达深层菜单时，动态路由生成后应回到原始目标；只有首页/登录页才跳默认菜单
+        const redirectPath = (to.path === '/' || to.path === '/user/login') ? getFirstAvailablePath(routes) : to.fullPath
         next({ path: redirectPath, replace: true })
       } catch (e) {
         console.error('生成动态路由失败:', e)

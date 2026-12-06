@@ -692,15 +692,8 @@ public class CodeGenController {
 		global.setProjectBuilder(ProjectBuilder.valueOf(projectBuilder));
 		Map<Component, Map<String, Object>> map = generator.getComponents();
 		org.hyw.tools.generator.compat.CompatibilityMatrix matrix = new org.hyw.tools.generator.compat.CompatibilityResolver().getMatrix();
-		org.hyw.tools.generator.compat.CompatibilityProfile profile;
-		if ("21".equals(global.getJavaVersion()) && springBootVersion != null && springBootVersion.startsWith("4.")) {
-			profile = matrix.resolveById("java21-boot4");
-			global.setPlatformId("java21-boot4");
-			logger.info("[step2] 命中 java21-boot4: springBootVersion={}", springBootVersion);
-		} else {
-			profile = matrix.resolveByJava(global.getJavaVersion());
-			logger.info("[step2] 未命中 java21-boot4，走默认: javaVersion={}, springBootVersion={}", global.getJavaVersion(), springBootVersion);
-		}
+		org.hyw.tools.generator.compat.CompatibilityProfile profile = resolveStep2Profile(matrix, global,
+				springBootVersion);
 		checkAndOverride(generator, profile, Component.SPRINGBOOT, "springboot_version", springBootVersion);
 		checkAndOverride(generator, profile, Component.SPRINGCLOUD, "springcloud_version", springCloudVersion);
 		checkAndOverride(generator, profile, Component.SPRINGCLOUD, "springcloud_alibaba_version", springCloudAlibabaVersion);
@@ -748,6 +741,29 @@ public class CodeGenController {
 		logger.info("[step2] 输出 - 成功, viewComponent: {}, registryCenter: {}", viewComponent, registryCenter);
 		return Result.ok();
 		}
+	}
+
+	/**
+	 * 根据第 2 步当前选择同步兼容档位。
+	 * <p>
+	 * platformId 的解析优先级高于 javaVersion，因此切换 Java 版本时必须同时更新
+	 * platformId，不能保留用户配置中上一次选择的档位。
+	 */
+	org.hyw.tools.generator.compat.CompatibilityProfile resolveStep2Profile(
+			org.hyw.tools.generator.compat.CompatibilityMatrix matrix, GlobalConf global,
+			String springBootVersion) {
+		org.hyw.tools.generator.compat.CompatibilityProfile profile;
+		if ("21".equals(global.getJavaVersion()) && springBootVersion != null
+				&& springBootVersion.startsWith("4.")) {
+			profile = matrix.resolveById("java21-boot4");
+			logger.info("[step2] 命中 java21-boot4: springBootVersion={}", springBootVersion);
+		} else {
+			profile = matrix.resolveByJava(global.getJavaVersion());
+			logger.info("[step2] 未命中 java21-boot4，走默认: javaVersion={}, springBootVersion={}",
+					global.getJavaVersion(), springBootVersion);
+		}
+		global.setPlatformId(profile.getId());
+		return profile;
 	}
 
 	private void checkAndOverride(Generator generator, org.hyw.tools.generator.compat.CompatibilityProfile profile, Component component, String key, String value) {

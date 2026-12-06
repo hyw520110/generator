@@ -4,6 +4,8 @@ import java.util.Set;
 
 import org.apache.commons.lang3.ArrayUtils;
 import org.yaml.snakeyaml.DumperOptions;
+import org.yaml.snakeyaml.nodes.NodeTuple;
+import org.yaml.snakeyaml.nodes.Tag;
 import org.yaml.snakeyaml.introspector.Property;
 import org.yaml.snakeyaml.representer.Representer;
 
@@ -15,11 +17,10 @@ import org.yaml.snakeyaml.representer.Representer;
 public class SkipRuntimeFieldsRepresenter extends Representer {
 
 	// 需要排除的运行时字段列表
-private static final String[] EXCLUDED_FIELDS = { "templateRenderer", // 模板渲染器（运行时对象）
+	private static final String[] EXCLUDED_FIELDS = { "templateRenderer", // 模板渲染器（运行时对象）
 			"contextBuilder", // 上下文构建器（运行时对象）
 			"pathResolver", // 路径解析器（运行时对象）
 			"resolvedPlatform", // 兼容性矩阵解析结果
-			"platformId", // 派生字段，保存时由 javaVersion 重新解析
 			"templateFamily", // 派生字段，保存时由 javaVersion 重新解析
 			"namespace", // 派生字段，保存时由 javaVersion 重新解析
 			"bytecodeRelease", // 派生字段，保存时由 javaVersion 重新解析
@@ -46,6 +47,16 @@ private static final String[] EXCLUDED_FIELDS = { "templateRenderer", // 模板�
 
 		// 配置枚举类型不带类型标签
 		this.addClassTag(Enum.class, org.yaml.snakeyaml.nodes.Tag.STR);
+	}
+
+	@Override
+	protected NodeTuple representJavaBeanProperty(Object javaBean, Property property, Object propertyValue,
+			Tag customTag) {
+		if (javaBean instanceof GlobalConf && "projectName".equals(property.getName())
+				&& !((GlobalConf) javaBean).hasExplicitProjectName()) {
+			return null;
+		}
+		return super.representJavaBeanProperty(javaBean, property, propertyValue, customTag);
 	}
 
 	@Override

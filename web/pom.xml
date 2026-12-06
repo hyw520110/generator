@@ -134,7 +134,6 @@
 									<includes>
 										<include>start.sh</include>
 										<include>stop.sh</include>
-										<include>package.sh</include>
 									</includes>
 								</resource>
 							</resources>

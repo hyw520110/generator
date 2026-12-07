@@ -315,7 +315,7 @@ count_deployable_modules() {
                 module_path="$PROJECT_ROOT_DIR/$relative_path/$module_name"
             fi
             
-            if [ -d "$module_path" ] && has_assembly_plugin "$module_path/pom.xml"; then
+            if [ -d "$module_path" ] && is_deployable_module "$module_path/pom.xml"; then
                 count=$((count + 1))
             fi
         done < <(grep -E "<module>[^<]*</module>" "$pom_file" | sed -E "s/.*<module>([^<]+)<\/module>.*/\1/")
@@ -369,7 +369,7 @@ list_available_modules() {
                             module_path="$PROJECT_ROOT_DIR/$relative_path/$module_name"
                         fi
 
-                        if [ -d "$module_path" ] && has_assembly_plugin "$module_path/pom.xml"; then
+                        if [ -d "$module_path" ] && is_deployable_module "$module_path/pom.xml"; then
                             order=$((order + 1))
                             local service_name
                             service_name=$(get_service_name_from_pom "$module_path/pom.xml")
@@ -417,7 +417,7 @@ list_available_modules() {
             fi
             
             if [ -d "$module_path" ]; then
-                if has_assembly_plugin "$module_path/pom.xml"; then
+                if is_deployable_module "$module_path/pom.xml"; then
                     printf "  %-30s [✓]\n" "$full_module_path"
                 else
                     printf "  %-30s [ ]\n" "$full_module_path"
@@ -427,7 +427,7 @@ list_available_modules() {
     done <<< "$pom_files"
 
     # 显示统计信息
-    echo "说明: [✓] = 包含 assembly plugin（$deployable_count 个可部署）"
+    echo "说明: [✓] = 允许常驻部署（$deployable_count 个可部署）"
 }
 
 # 预览构建命令
@@ -612,6 +612,13 @@ has_assembly_plugin() {
         return 1
     fi
     grep -q "<artifactId>maven-assembly-plugin</artifactId>" "$pom_file"
+}
+
+# 交互或一次性程序仍可构建打包，通过模块属性排除常驻发布。
+is_deployable_module() {
+    local pom_file=$1
+    has_assembly_plugin "$pom_file" || return 1
+    ! grep -Eq '^[[:space:]]*<deploy\.skip>[[:space:]]*true[[:space:]]*</deploy\.skip>[[:space:]]*$' "$pom_file"
 }
 
 # 查找所有包含模块定义的 pom.xml 文件
@@ -985,6 +992,7 @@ extract_build_order_from_log() {
     while IFS= read -r module_name; do
         while IFS= read -r pom_file; do
             if [ -n "$pom_file" ] && [ -f "$pom_file" ]; then
+                is_deployable_module "$pom_file" || continue
                 # 提取前15行作为header
                 local header=$(head -n 15 "$pom_file")
 

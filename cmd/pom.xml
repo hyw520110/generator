@@ -15,6 +15,7 @@
 	<url>http://www.github.com/hyw520110/generator.git</url>
 	<properties>
 		<main.class>org.hyw.tools.generator.cmd.CmdGenerator</main.class>
+		<deploy.skip>true</deploy.skip>
 	</properties>
 
 	<dependencies>

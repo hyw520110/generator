@@ -701,8 +701,10 @@ set -euo pipefail
         always {
             script {
                 dir(env.WORKSPACE) {
-                    // 清理工作空间过期的构建缓存，防暴涨
-                    // sh "docker system prune -f"
+                    // 清理本次任务的制品暂存，归档独立保留。
+                    if (fileExists(".ci-artifacts/${env.BUILD_NUMBER}")) {
+                        dir(".ci-artifacts/${env.BUILD_NUMBER}") { deleteDir() }
+                    }
                     if (fileExists("./target/dependency-check-report.html")) {
                         publishHTML([allowMissing: true, alwaysLinkToLastBuild: true, keepAll: true, reportDir: './target', reportFiles: 'dependency-check-report.html', reportName: 'Dependency Check 漏洞报告', reportTitles: '安全报告'])
                     }

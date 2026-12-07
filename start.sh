@@ -142,7 +142,7 @@ readonly DEFAULT_LOG_CONTEXT=50
 # 成功关键字命中后继续观察的秒数，避免应用刚暴露端口后又因注册中心等异步初始化失败退出。
 readonly DEFAULT_STARTUP_STABILIZE_SECONDS=5
 # 端口排除模式（默认排除以222开头的5位端口，即22200-22299）
-PORT_EXCLUDE_PATTERN="${PORT_EXCLUDE_PATTERN:-^222[0-9]{2}$}"
+PORT_EXCLUDE_PATTERN="${PORT_EXCLUDE_PATTERN:-^222[0-9][0-9]$}"
 success_keywords="Started .* in|Tomcat started on port|Undertow started on port|Application startup completed|Started .*Application[.]kt|Netty started on port|已启动|启动完成|应用已启动|服务已启动|Application running|started successfully|服务已运行"
 error_keywords="APPLICATION FAILED TO START|Failed to start|Error starting ApplicationContext|Application startup failed|Application run failed|java[.]lang[.]OutOfMemoryError|BindException|BeanCreationException|failed to load|Injection of autowired dependencies failed|UnsatisfiedDependencyException|Started container failed|Failed to start bean|Unable to start web server|RemotingConnectException"
 # 通用日志函数

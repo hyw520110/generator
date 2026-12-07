@@ -6,7 +6,7 @@
 
 buildArgs 一行一个参数，附加选项须由构建入口支持。模块发现使用 package.sh 四列 TSV 接口，诊断写 stderr。构建默认使用不带 deploy-app 标签的节点，settings.build_node_label 可指定构建标签表达式。主机发布将带版本的 tar.gz 服务包、SHA256 和配套脚本经 Jenkins 节点通道传送到所选在线 deploy-app 节点，再调用 deploy.sh 执行该节点的本机部署；复用节点连接配置，无需部署节点安装 Git 或 Maven。ZIP 包同时保留。单容器及 Compose 使用根目录 container.sh，与主机部署独立。
 
-交互式或一次性模块可在模块 POM 的 properties 中设置 `<deploy.skip>true</deploy.skip>`，保留正常构建与打包，并从常驻服务清单和发布顺序中排除。
+构建页面沿用 rollback_on_failure 参数选择失败处理：continue 默认失败继续，继续处理其余服务和节点，最后汇总并将任务标记为失败；abort 在首个失败时中止；rollback 按部署脚本的环境策略尝试回滚并中止。交互式程序和启动失败均按部署失败处理。
 
 sonarqube/ 和 owasp/ 提供独立质量任务。漏洞豁免模板为空，项目规则必须单独复核。通知使用 Jenkins Secret Text 凭据；默认未配置时跳过。插件脚本默认只读状态，--dry-run 不联网，--install 才提交安装且不自动重启。
 

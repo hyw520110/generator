@@ -63,7 +63,7 @@ def configureBuildParameters(Map defaults, List moduleChoices = []) {
     [$class: 'ChoiceParameter', name: 'modules', choiceType: 'PT_CHECKBOX', filterable: true, filterLength: 1, description: '不勾选时由 package.sh 自动检测变更；勾选时构建指定模块及依赖。清单在检出后刷新', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: true, script: moduleScript]]],
     choice(name: 'deploy_action', choices: ['deploy', 'build_only', 'docker_push', 'k8s_deploy', 'rollback'], description: '默认主机部署，必须勾选目标服务器；仅验证构建时选择 build_only'),
     [$class: 'CascadeChoiceParameter', name: 'deploy_remotes', choiceType: 'PT_CHECKBOX', referencedParameters: 'deploy_action', description: '勾选带 deploy-app 标签的在线节点；仅 deploy 动作生效，不默认勾选', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: false, script: targetScript]]],
-    booleanParam(name: 'rollback_on_failure', defaultValue: true, description: '主机发布失败回滚；Helm 失败自动恢复已完成的 release'),
+    choice(name: 'rollback_on_failure', choices: ['continue', 'abort', 'rollback'], description: '失败处理：continue=失败继续（默认），abort=失败中止，rollback=按环境策略尝试回滚并中止；任何失败均使任务最终失败'),
     booleanParam(name: 'fast_mode', defaultValue: true, description: '跳过测试与可选质量检查；staging/prod 禁止'),
     booleanParam(name: 'run_sonar', defaultValue: false, description: '执行 SonarQube 及质量门禁'),
     booleanParam(name: 'run_sql_review', defaultValue: false, description: '执行轻量 SQL 规则检查'),
@@ -86,12 +86,18 @@ def buildOptions = [
     clean_workspace: false, webhook_credentials_id: 'generic-webhook-token', webhook_ref_regex: '^refs/heads/.*$',
     feishu_webhook_credentials_id: '', feishu_secret_credentials_id: '',
     branch: pipelineDefaults.sourceDirectory ? 'WORKTREE' : '', profile: 'dev', modules: '',
-    deploy_action: 'deploy', deploy_remotes: '', rollback_on_failure: true, fast_mode: false,
+    deploy_action: 'deploy', deploy_remotes: '', rollback_on_failure: 'continue', fast_mode: false,
     run_sonar: false, run_sql_review: false, auto_build_enabled: false, feishu_notify_policy: 'failure_only'
 ] + (pipelineDefaults.settings ?: [:])
 // 只允许操作选项覆盖任务配置，忽略迁移前遗留的技术参数。
 buildOptions += params.findAll { key, value -> visibleParameterNames.contains(key) }
 if (!(buildOptions.builder in ['mvnd', 'mvn'])) error '构建工具必须为 mvnd 或 mvn'
+def failurePolicy = buildOptions.rollback_on_failure
+// 兼容已保存的布尔参数；页面使用统一失败处理选项。
+if (failurePolicy instanceof Boolean) failurePolicy = failurePolicy ? 'rollback' : 'continue'
+if (!(failurePolicy in ['continue', 'abort', 'rollback'])) error '失败处理必须为 continue、abort 或 rollback'
+buildOptions.deploy_failure_policy = failurePolicy == 'continue' ? 'continue' : 'abort'
+buildOptions.rollback_on_failure = failurePolicy == 'rollback'
 
 def webhookTriggers = buildOptions.auto_build_enabled ? [[$class: 'GenericTrigger', genericVariables: [[key: 'ref', value: '$.ref']], tokenCredentialId: buildOptions.webhook_credentials_id ?: 'generic-webhook-token', printContributedVariables: false, printPostContent: false, regexpFilterText: '$ref', regexpFilterExpression: buildOptions.webhook_ref_regex ?: '^refs/heads/.*$']] : []
 properties([parameters(configureBuildParameters(pipelineDefaults, pipelineDefaults.moduleChoices)), pipelineTriggers(webhookTriggers)])
@@ -224,7 +230,10 @@ python3 "$JENKINS_HELPER_DIR/ci/archive_services.py" --workspace "$WORKSPACE" --
     def transferName = "host-deploy-${env.BUILD_NUMBER}"
     stash name: transferName, includes: "deploy.sh,start.sh,stop.sh,status.sh,skywalking-agent.sh,.service-order.conf,.ci-artifacts/${env.BUILD_NUMBER}/**", useDefaultExcludes: false
     def targets = buildOptions.deploy_remotes.tokenize(',').collect { it.trim() }.findAll { it }
+    def abortOnFailure = buildOptions.deploy_failure_policy == 'abort'
+    def failedTargets = []
     def deployEnvironment = [
+        "FAIL_FAST=${abortOnFailure ? 'true' : 'false'}",
         'REMOTES_STR=',
         "SERVICE_NAMES=${env.TARGET_SERVICES ?: ''}",
         "DEPLOY_BASE_DIR=${buildOptions.deploy_base_dir?.trim() ?: ''}",
@@ -238,37 +247,47 @@ python3 "$JENKINS_HELPER_DIR/ci/archive_services.py" --workspace "$WORKSPACE" --
     if (buildOptions.profile == 'dev' && !buildOptions.rolling_host_deploy) {
         deployEnvironment += 'STARTUP_STABILIZE_SECONDS=0'
     }
-    def failFastArg = (buildOptions.rolling_host_deploy || buildOptions.profile != 'dev') ? '--fail-fast' : ''
+    def failFastArg = abortOnFailure ? '--fail-fast' : ''
+    echo "部署失败策略: ${abortOnFailure ? '失败中止' : '失败继续，最后汇总失败'}"
     for (target in targets) {
-        if (!nodesByLabel(label: 'deploy-app', offline: false).contains(target)) error "部署节点已离线或标签无效: ${target}"
-        echo "通过 Jenkins 节点通道发布: ${target}；当前节点成功后继续下一台"
-        node(target) {
-            ws("${pwd()}@deploy-${env.BUILD_NUMBER}") {
-                try {
-                    unstash transferName
-                    withEnv(deployEnvironment + ["WORKSPACE=${pwd()}"]) {
-                        sh """#!/usr/bin/env bash
-set -euo pipefail
-bash ./deploy.sh --skip-build --src-dir "\$WORKSPACE/.ci-artifacts/\$BUILD_NUMBER" ${failFastArg}
-"""
-                        if (buildOptions.rolling_host_deploy && buildOptions.rolling_gateway_port?.trim()) {
-                            def port = buildOptions.rolling_gateway_port.trim()
-                            if (!(port ==~ /[0-9]+/) || port.toInteger() < 1 || port.toInteger() > 65535) error '滚动发布健康检查端口无效'
-                            def path = buildOptions.rolling_health_path?.trim() ?: ''
-                            if (path) {
-                                if (!path.startsWith('/') || path.contains('\n') || path.contains('\r')) error '滚动发布健康检查路径无效'
-                                sh "curl -fsS --connect-timeout 5 --max-time 15 --retry 2 ${helpers.shellQuote('http://127.0.0.1:' + port + path)}"
-                            } else {
-                                sh "timeout 5 bash -c ${helpers.shellQuote('</dev/tcp/127.0.0.1/' + port)}"
+        try {
+            if (!nodesByLabel(label: 'deploy-app', offline: false).contains(target)) error "部署节点已离线或标签无效: ${target}"
+            echo "通过 Jenkins 节点通道发布: ${target}；逐台执行部署"
+            node(target) {
+                ws("${pwd()}@deploy-${env.BUILD_NUMBER}") {
+                    try {
+                        unstash transferName
+                        withEnv(deployEnvironment + ["WORKSPACE=${pwd()}"]) {
+                            sh """#!/usr/bin/env bash
+    set -euo pipefail
+    bash ./deploy.sh --skip-build --src-dir "\$WORKSPACE/.ci-artifacts/\$BUILD_NUMBER" ${failFastArg}
+    """
+                            if (buildOptions.rolling_host_deploy && buildOptions.rolling_gateway_port?.trim()) {
+                                def port = buildOptions.rolling_gateway_port.trim()
+                                if (!(port ==~ /[0-9]+/) || port.toInteger() < 1 || port.toInteger() > 65535) error '滚动发布健康检查端口无效'
+                                def path = buildOptions.rolling_health_path?.trim() ?: ''
+                                if (path) {
+                                    if (!path.startsWith('/') || path.contains('\n') || path.contains('\r')) error '滚动发布健康检查路径无效'
+                                    sh "curl -fsS --connect-timeout 5 --max-time 15 --retry 2 ${helpers.shellQuote('http://127.0.0.1:' + port + path)}"
+                                } else {
+                                    sh "timeout 5 bash -c ${helpers.shellQuote('</dev/tcp/127.0.0.1/' + port)}"
+                                }
                             }
                         }
+                    } finally {
+                        deleteDir()
                     }
-                } finally {
-                    deleteDir()
                 }
             }
+        } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException interrupted) {
+            throw interrupted
+        } catch (Exception failure) {
+            if (abortOnFailure) throw failure
+            failedTargets.add(target)
+            echo "节点 ${target} 部署失败，继续其余节点: ${failure.message}"
         }
     }
+    if (failedTargets) error "部署失败节点: ${failedTargets.join(', ')}；其余节点已按策略执行"
 }
 
 pipeline {

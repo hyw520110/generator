@@ -3,6 +3,7 @@
 	<includeBaseDirectory>true</includeBaseDirectory>
 	<formats>
 		<format>zip</format>
+		<format>tar.gz</format>
 	</formats>
 	<dependencySets>
 		<dependencySet>
@@ -41,4 +42,4 @@
 			</includes>
 		</fileSet>
 	</fileSets>
-</assembly> 
+</assembly>

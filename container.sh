@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# 单容器及 Compose 发布入口；Java 主机部署使用同目录 deploy.sh。
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+MODE="${1:-help}"; [[ $# -eq 0 ]] || shift
+DRY_RUN=false IMAGE="" NAME="" PORT="8080:8080" JVM="" PROFILE=""
+AGENT_NAME="" AGENT_BACKEND="" DIRECTORY="$SCRIPT_DIR" ACTION=up
+AGENT_JAR="${CONTAINER_SKYWALKING_AGENT_JAR:-/opt/skywalking-agent/skywalking-agent.jar}"
+HEALTH_URL="" WAIT_SECONDS=60 PURGE=false ENV_FILE=""
+VOLUMES=()
+error() { printf '[ERROR] %s\n' "$*" >&2; }
+help() {
+    cat <<'EOF'
+用法:
+  container.sh run --image IMAGE [--name NAME] [--port HOST:CONTAINER]
+      [--jvm OPTS] [--profile PROFILE] [--env-file FILE] [--volume SRC:DST]
+      [--health-url URL] [--wait SECONDS] [--dry-run]
+  container.sh compose --dir DIR [build|up|down|restart|status|logs|cleanup]
+      [--wait SECONDS] [--purge] [--dry-run]
+
+普通 down/cleanup 保留数据卷；--purge 明确删除当前 Compose 项目的数据卷。
+私有镜像默认使用 Docker 已有登录；可通过 REGISTRY_USER/REGISTRY_PASSWORD 登录。
+发布失败返回非零；单容器发布失败时恢复已保留的旧容器。
+EOF
+}
+case "$MODE" in
+    help|-h|--help) help; exit 0 ;;
+    build|up|down|restart|status|logs|cleanup) ACTION="$MODE"; MODE=compose ;;
+    run|compose) ;;
+    *)
+        # 项目入口支持 SERVICE TAG NAME HOST_PORT CONTAINER_PORT JVM PROFILE AGENT BACKEND。
+        [[ $# -ge 1 ]] || { help >&2; exit 1; }
+        IMAGE="$MODE:$1"; NAME="${2:-$MODE}"; PORT="${3:-8080}:${4:-8080}"
+        JVM="${5:-}"; PROFILE="${6:-}"; AGENT_NAME="${7:-$MODE}"; AGENT_BACKEND="${8:-}"
+        MODE=run; set -- ;;
+esac
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --image|--name|--port|--jvm|--profile|--env-file|--volume|--health-url|--wait|--dir|--agent-jar|--agent-name|--agent-backend)
+            [[ $# -ge 2 && -n "$2" ]] || { error "参数 $1 缺少值"; exit 1; }
+            case "$1" in
+                --image) IMAGE="$2" ;; --name) NAME="$2" ;; --port) PORT="$2" ;;
+                --jvm) JVM="$2" ;; --profile) PROFILE="$2" ;; --env-file) ENV_FILE="$2" ;;
+                --volume) VOLUMES+=("$2") ;; --health-url) HEALTH_URL="$2" ;;
+                --wait) WAIT_SECONDS="$2" ;; --dir) DIRECTORY="$2" ;;
+                --agent-jar) AGENT_JAR="$2" ;; --agent-name) AGENT_NAME="$2" ;; --agent-backend) AGENT_BACKEND="$2" ;;
+            esac
+            shift 2 ;;
+        --dry-run) DRY_RUN=true; shift ;;
+        --purge) PURGE=true; shift ;;
+        build|up|down|restart|status|logs|cleanup) ACTION="$1"; shift ;;
+        -h|--help) help; exit 0 ;;
+        *) error "未知参数: $1"; exit 1 ;;
+    esac
+done
+[[ "$WAIT_SECONDS" =~ ^[1-9][0-9]*$ && ${#WAIT_SECONDS} -le 6 ]] || { error '等待时间必须为正整数'; exit 1; }
+[[ -z "$HEALTH_URL" || "$HEALTH_URL" =~ ^https?://[^[:space:]]+$ ]] || { error '健康检查只支持 HTTP/HTTPS URL'; exit 1; }
+[[ -z "$ENV_FILE" || -f "$ENV_FILE" ]] || { error 'env 文件不存在'; exit 1; }
+if [[ "$MODE" == run ]]; then
+    [[ "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$ ]] || { error '镜像引用格式无效'; exit 1; }
+    NAME="${NAME:-${IMAGE##*/}}"; NAME="${NAME%%:*}"; NAME="${NAME%%@*}"
+    [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { error '容器名格式无效'; exit 1; }
+    [[ "$PORT" =~ ^([0-9]+):([0-9]+)$ ]] || { error '端口格式必须为 HOST:CONTAINER'; exit 1; }
+    for number in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; do
+        [[ ${#number} -le 5 ]] && (( 10#$number >= 1 && 10#$number <= 65535 )) || { error '端口超出范围'; exit 1; }
+    done
+    [[ "$DRY_RUN" != true ]] || { printf '预览: 发布镜像 %s 到容器 %s，端口 %s\n' "$IMAGE" "$NAME" "$PORT"; exit 0; }
+else
+    DIRECTORY=$(cd "$DIRECTORY" && pwd -P) || { error 'Compose 目录不存在'; exit 1; }
+    COMPOSE_FILE=""
+    for file in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+        if [[ -f "$DIRECTORY/$file" ]]; then COMPOSE_FILE="$DIRECTORY/$file"; break; fi
+    done
+    [[ -n "$COMPOSE_FILE" ]] || { error '未找到 Compose 配置'; exit 1; }
+    [[ "$DRY_RUN" != true ]] || { printf '预览: Compose %s，目录 %s，删除卷 %s\n' "$ACTION" "$DIRECTORY" "$PURGE"; exit 0; }
+fi
+command -v docker >/dev/null || { error '需要 Docker'; exit 1; }
+docker info >/dev/null || { error 'Docker 不可用'; exit 1; }
+[[ -z "$HEALTH_URL" ]] || command -v curl >/dev/null || { error 'HTTP 健康检查需要 curl'; exit 1; }
+wait_container() {
+    local container="$1" deadline="${HEALTH_DEADLINE:-$((SECONDS + WAIT_SECONDS))}" state stable=0
+    while (( SECONDS < deadline )); do
+        state=$(docker inspect --format '{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container" 2>/dev/null || true)
+        if [[ "$state" == 'true healthy' || "$state" == 'true none' ]]; then
+            if [[ -z "$HEALTH_URL" ]]; then
+                stable=$((stable + 1))
+                if [[ "$state" == 'true healthy' ]] || (( stable >= 2 || WAIT_SECONDS == 1 )); then return 0; fi
+                sleep 1; continue
+            fi
+            local remaining=$((deadline - SECONDS)) request_timeout
+            request_timeout=$remaining; (( request_timeout <= 3 )) || request_timeout=3
+            if (( request_timeout > 0 )) && curl -fsS --connect-timeout "$request_timeout" --max-time "$request_timeout" "$HEALTH_URL" >/dev/null 2>&1; then return 0; fi
+        fi
+        sleep 1
+    done
+    error "容器未在时限内就绪: $container"
+    return 1
+}
+if [[ "$MODE" == compose ]]; then
+    if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose)
+    elif command -v docker-compose >/dev/null 2>&1; then COMPOSE=(docker-compose)
+    else error '需要 Docker Compose'; exit 1; fi
+    COMPOSE+=(-f "$COMPOSE_FILE" --project-directory "$DIRECTORY")
+    case "$ACTION" in
+        build) "${COMPOSE[@]}" build ;;
+        down|cleanup)
+            DOWN_ARGS=(down); [[ "$PURGE" != true ]] || DOWN_ARGS+=(--volumes)
+            "${COMPOSE[@]}" "${DOWN_ARGS[@]}" ;;
+        status) "${COMPOSE[@]}" ps ;;
+        logs) "${COMPOSE[@]}" logs --tail 200 ;;
+        up|restart)
+            UP_ARGS=(up -d); [[ "$ACTION" != restart ]] || UP_ARGS+=(--force-recreate)
+            "${COMPOSE[@]}" "${UP_ARGS[@]}"
+            ids=$("${COMPOSE[@]}" ps -q)
+            [[ -n "$ids" ]] || { error 'Compose 没有运行中的服务容器'; exit 1; }
+            HEALTH_DEADLINE=$((SECONDS + WAIT_SECONDS))
+            for id in $ids; do wait_container "$id" || exit 1; done ;;
+    esac
+    exit 0
+fi
+
+# 锁和运行数据放在用户缓存中，不在运维源码目录生成。
+LOCK_ROOT="$HOME/.cache/ops/container-locks"
+mkdir -p "$LOCK_ROOT"
+LOCK="$LOCK_ROOT/$NAME.lock"
+mkdir "$LOCK" 2>/dev/null || { error '该容器正在发布；确认没有发布任务后再清理锁目录'; exit 1; }
+OLD_NAME="" OLD_RUNNING=false OLD_RENAMED=false PUBLISHED=false
+cleanup_publish() {
+    local status="$1"
+    if [[ "$status" != 0 && "$OLD_RENAMED" == true && "$PUBLISHED" != true ]]; then
+        docker rm -f "$NAME" >/dev/null 2>&1 || true
+        if docker rename "$OLD_NAME" "$NAME"; then
+            [[ "$OLD_RUNNING" != true ]] || docker start "$NAME" >/dev/null || error '旧容器恢复启动失败'
+        else error '旧容器名称恢复失败'; fi
+    fi
+    rmdir "$LOCK" 2>/dev/null || true
+}
+trap 'cleanup_publish "$?"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ -n "${REGISTRY_USER:-}" || -n "${REGISTRY_PASSWORD:-}" ]]; then
+    [[ -n "${REGISTRY_USER:-}" && -n "${REGISTRY_PASSWORD:-}" ]] || { error '仓库用户名和密码必须同时提供'; exit 1; }
+    registry="${IMAGE%%/*}"
+    if [[ "$IMAGE" != */* || ( "$registry" != *.* && "$registry" != *:* && "$registry" != localhost ) ]]; then registry=docker.io; fi
+    printf '%s' "$REGISTRY_PASSWORD" | docker login --username "$REGISTRY_USER" --password-stdin "$registry"
+fi
+docker pull "$IMAGE"
+if docker container inspect "$NAME" >/dev/null 2>&1; then
+    OLD_RUNNING=$(docker inspect --format '{{.State.Running}}' "$NAME")
+    OLD_NAME="$NAME.previous-$(date +%Y%m%d%H%M%S)-$$"
+    docker stop "$NAME"
+    if ! docker rename "$NAME" "$OLD_NAME"; then docker start "$NAME" >/dev/null || true; exit 1; fi
+    OLD_RENAMED=true
+fi
+RUN=(docker run -d --restart=unless-stopped --name "$NAME" -p "$PORT")
+[[ -z "$ENV_FILE" ]] || RUN+=(--env-file "$ENV_FILE")
+for volume in ${VOLUMES[@]+"${VOLUMES[@]}"}; do RUN+=(--volume "$volume"); done
+if [[ -n "$AGENT_BACKEND" ]]; then
+    JVM="$JVM -javaagent:$AGENT_JAR -Dskywalking.agent.service_name=${AGENT_NAME:-$NAME} -Dskywalking.collector.backend_service=$AGENT_BACKEND"
+fi
+[[ -z "$JVM" ]] || RUN+=(-e "JAVA_TOOL_OPTIONS=$JVM")
+[[ -z "$PROFILE" ]] || RUN+=(-e "SPRING_PROFILES_ACTIVE=$PROFILE")
+RUN+=("$IMAGE")
+if "${RUN[@]}" && wait_container "$NAME"; then
+    PUBLISHED=true
+    [[ -z "$OLD_NAME" ]] || docker rm "$OLD_NAME" >/dev/null || error '发布已成功，旧容器保留待清理'
+    printf '容器发布成功: %s\n' "$NAME"
+else
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    error '容器发布失败'
+    exit 1
+fi

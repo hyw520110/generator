@@ -181,6 +181,14 @@ global:
 
 Jenkins 可用 `bash ./package.sh --list-modules --format=tsv` 获取四列模块清单（序号、模块路径、服务名、Helm Key）。stdout 仅包含 TSV 数据，诊断信息写入 stderr；解析失败时应停止发布。
 
+构建工具可通过 `--builder=mvnd` 或 `--builder=mvn` 选择；不指定时优先使用已安装的 mvnd，不执行版本探测。Java 主机部署使用 `deploy.sh`，配套启停脚本位于项目根目录；单容器及 Compose 使用独立的 `container.sh`。构建同时生成带 Maven 版本的 ZIP 与 tar.gz 分发包，Jenkins 主机发布使用 tar.gz。发布 Web 服务时选择 `web` 模块，服务名为 `generator-web`；`cmd` 是命令行工具分发包。
+
+```bash
+bash ./package.sh --builder=mvnd --verbose
+bash ./deploy.sh --dry-run --skip-build --services generator-web
+bash ./container.sh compose --dir . up --dry-run
+```
+
 1. **构建并启动：**
    ```bash
    # 进入项目根目录

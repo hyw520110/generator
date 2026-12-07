@@ -16,10 +16,11 @@ readonly DEP_FILE="$PROJECT_ROOT_DIR/.service-order.conf"
 MAVEN_PROFILE="${DEFAULT_MAVEN_PROFILE}"
 TOOL_RUNTIME="default"
 TARGET_MODULE=""
+BUILDER_CHOICE=""
 OFFLINE_MODE=false
 CLEAN_BUILD=true
 SKIP_TESTS=true
-PARALLEL_THREADS="2C"
+PARALLEL_THREADS="1C"
 BUILD_COMMAND=""
 VERBOSE_MODE=false
 maven_output=""
@@ -67,9 +68,10 @@ show_help() {
   -P, --profile=<profile>  指定 Maven profile（默认: dev）
   --tool-runtime=<runtime>  生成器自身运行包：default、boot2、boot3、all（默认: default）
   --offline           离线构建模式
+  --builder=<mvnd|mvn>  指定构建工具（默认自动选择，优先 mvnd）
   --no-clean          跳过清理阶段
   --with-tests        执行测试
-  --threads=<num>     并行线程数（默认: 2C）
+  --threads=<num>     并行线程数（默认: 1C，显式参数优先生效）
   --verbose, -v       详细输出模式
   --list-modules      列出所有可用模块
   --dry-run          只显示将要执行的命令，不实际执行
@@ -150,6 +152,15 @@ parse_arguments() {
 
     while [[ $# -gt 0 ]]; do
         case $1 in
+            --builder=*)
+                BUILDER_CHOICE="${1#*=}"
+                case "$BUILDER_CHOICE" in mvnd|mvn) ;; *) die '--builder 仅支持 mvnd 或 mvn' ;; esac
+                shift
+                ;;
+            -v|--verbose)
+                VERBOSE_MODE=true
+                shift
+                ;;
             -m|--module=*)
                 if [[ "$1" == -m ]]; then
                     # 处理 -m module 形式
@@ -220,7 +231,7 @@ parse_arguments() {
             --threads=*)
                 local thread_value="${1#--threads=}"
                 # 验证线程参数格式（数字或带C后缀的格式）
-                if [[ "$thread_value" =~ ^[0-9]+C?$ ]]; then
+                if [[ "$thread_value" =~ ^[1-9][0-9]*C?$ ]]; then
                     PARALLEL_THREADS="$thread_value"
                 else
                     die "无效的线程参数: $thread_value。应为数字或带C后缀的格式（如 4 或 2C）"
@@ -245,7 +256,7 @@ parse_arguments() {
                 ;;
             *)
                 # 如果参数不是选项，可能是一个 Maven profile
-                if [[ "$1" =~ ^-[a-zA-Z] ]]; then
+                if [[ "$1" == -* ]]; then
                     die "未知选项: $1。使用 -h 或 --help 查看帮助信息。"
                 else
                     # 将未识别的参数作为 Maven profile（保留原有逻辑）
@@ -483,7 +494,7 @@ append_maven_profile() {
     fi
 }
 
-# 根据生成器运行包类型解析 Maven profile。
+# 根据构建选项解析 Maven profile。
 resolve_maven_profiles() {
     local profiles="$MAVEN_PROFILE"
     case "$TOOL_RUNTIME" in
@@ -562,37 +573,32 @@ get_os_type() {
 setup_maven_daemon() {
     log_debug "配置 Maven 构建工具..."
 
-    # 检查项目本地 mvnd
-    if [ -f "$MVND_DIR/bin/mvnd" ]; then
-        BUILD_COMMAND="$MVND_DIR/bin/mvnd"
-        log_info "使用项目本地 mvnd: $BUILD_COMMAND"
-        return 0
-    fi
-
-    # 检查全局 mvnd
-    if command -v mvnd >/dev/null 2>&1; then
-        BUILD_COMMAND="mvnd"
-        log_info "使用全局 mvnd: $(which mvnd)"
-        return 0
-    fi
-
-    # 尝试安装 mvnd
-    if [ -f "$SCRIPT_DIR/mvnd.sh" ]; then
-        log_info "尝试安装 mvnd..."
-        if bash "$SCRIPT_DIR/mvnd.sh"; then
-            # 重新检查
-            if command -v mvnd >/dev/null 2>&1; then
-                BUILD_COMMAND="mvnd"
-                log_info "mvnd 安装成功"
-                return 0
-            fi
-        fi
-    fi
+    # 只检查可执行文件，不运行可能阻塞的版本探测，也不在构建时自动安装。
+    local candidate
+    case "$BUILDER_CHOICE" in
+        mvn)
+            candidate=$(command -v mvn 2>/dev/null || true)
+            [ -n "$candidate" ] || candidate="${MAVEN_HOME:-}/bin/mvn"
+            [ -x "$candidate" ] || die '--builder=mvn 但未找到可执行的 mvn'
+            BUILD_COMMAND="$candidate"
+            return 0
+            ;;
+        mvnd|'')
+            for candidate in "$MVND_DIR/bin/mvnd" "${MVND_HOME:-}/bin/mvnd" "$(command -v mvnd 2>/dev/null || true)"; do
+                if [ -x "$candidate" ]; then BUILD_COMMAND="$candidate"; return 0; fi
+            done
+            [ "$BUILDER_CHOICE" != mvnd ] || die '--builder=mvnd 但未找到可执行的 mvnd'
+            ;;
+    esac
 
     # 回退到 Maven
     if command -v mvn >/dev/null 2>&1; then
         BUILD_COMMAND="mvn"
         log_info "使用 Maven: $(which mvn)"
+        return 0
+    fi
+    if [ -n "${MAVEN_HOME:-}" ] && [ -x "$MAVEN_HOME/bin/mvn" ]; then
+        BUILD_COMMAND="$MAVEN_HOME/bin/mvn"
         return 0
     fi
 
@@ -779,14 +785,14 @@ build_maven_command() {
     # 并行构建参数
     # mvn 使用 -T 参数，mvnd 使用 --threads 参数
     if [ -n "$PARALLEL_THREADS" ]; then
-        if [[ "$BUILD_COMMAND" == *"mvn"* ]]; then
-            maven_args+=("-T" "$PARALLEL_THREADS")
-        elif [[ "$BUILD_COMMAND" == *"mvnd"* ]]; then
+        if [[ "${BUILD_COMMAND##*/}" == mvnd ]]; then
             maven_args+=("--threads" "$PARALLEL_THREADS")
+        else
+            maven_args+=("-T" "$PARALLEL_THREADS")
         fi
     fi
 
-    # Maven profile：业务 profile + 可选生成器运行时 profile
+    # Maven profile：业务配置与可选构建配置。
     local resolved_profiles
     resolved_profiles=$(resolve_maven_profiles)
     if [ -n "$resolved_profiles" ] && [ "$resolved_profiles" != "$DEFAULT_MAVEN_PROFILE" ]; then
@@ -810,7 +816,7 @@ build_maven_command() {
 
     # 详细输出
     if [[ "$VERBOSE_MODE" == true ]]; then
-        maven_args+=("-X")
+        maven_args+=("-e")
     fi
 
     echo "$BUILD_COMMAND ${maven_args[*]}"
@@ -829,7 +835,6 @@ setup_build_environment() {
     # 重新获取CPU核心数以确保准确性
     cpu_cores=$(get_cpu_cores)
 	# 计算推荐线程数：1C 是最安全的选择，避免OOM
-	PARALLEL_THREADS="1C"
     # 设置 Maven 环境变量
     export MAVEN_OPTS="${MAVEN_OPTS:-"-Xmx2048m"}"
 

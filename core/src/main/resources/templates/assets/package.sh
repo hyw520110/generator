@@ -7,6 +7,8 @@ set -euo pipefail  # 严格错误处理模式
 
 # --- 全局变量定义 ---
 readonly SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+# 脚本自身的绝对路径，用于把排序算法版本纳入结构指纹。
+readonly SCRIPT_SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
 # 支持项目根目录及 scripts/java-app 等嵌套入口。
 project_root_candidate="$SCRIPT_DIR"
 while [ ! -f "$project_root_candidate/pom.xml" ] && [ "$project_root_candidate" != / ]; do
@@ -18,22 +20,34 @@ readonly DEFAULT_MAVEN_PROFILE="dev"
 readonly TOOLS_DIR="${PROJECT_ROOT_DIR}/.tools"
 readonly MVND_DIR="${TOOLS_DIR}/mvnd"
 readonly MVND_INSTALL_SCRIPT="${MVND_INSTALL_SCRIPT:-$PROJECT_ROOT_DIR/build-tools/mvnd/mvnd.sh}"
+readonly BUILD_METADATA_SCRIPT="${BUILD_METADATA_SCRIPT:-$SCRIPT_DIR/build-metadata.py}"
 readonly DEP_FILE="$PROJECT_ROOT_DIR/.service-order.conf"
+readonly DEP_FILE_OVERRIDE="$PROJECT_ROOT_DIR/.service-order.override"
 readonly DEP_FILE_IGNORE_ENTRY=".service-order.conf"
+readonly DEP_FILE_OVERRIDE_ENTRY=".service-order.override"
+# 服务顺序文件的格式/算法版本，纳入结构指纹；调整排序逻辑时递增。
+readonly SERVICE_ORDER_FORMAT_VERSION="2"
+# 读取人工顺序文件时区分两个数组的标记行；artifactId 不可能包含 '#'，不会与真实服务名冲突。
+readonly OVERRIDE_PATHS_MARKER="#--module-paths--#"
 # 全局变量
 MAVEN_PROFILE="${DEFAULT_MAVEN_PROFILE}"
 TARGET_MODULE=""
+BUILDER_CHOICE=""  # "mvnd" 或 "mvn"，空=自动探测
 OFFLINE_MODE=false
+UPDATE_SNAPSHOTS=false
 CLEAN_BUILD=true
 SKIP_TESTS=true
 FLATTEN_SKIP="${FLATTEN_SKIP:-true}"
 PARALLEL_THREADS="1C"
 LOCAL_RUN=false
 BUILD_COMMAND=""
+BUILD_LOG_FILE=""
 VERBOSE_MODE=false
 BUILD_PROGRESS_INTERVAL_SECONDS="${BUILD_PROGRESS_INTERVAL_SECONDS:-30}"
 INSTALL_MODE=false
 FAILURE_REPORTED=false
+# 缺少 Python 3 或 build-metadata.py 时只提示一次降级
+METADATA_FALLBACK_NOTIFIED=false
 # 动态变更模块检测的计划与成功快照
 DYNAMIC_CHANGED_MODULES=()
 DYNAMIC_CHANGES_DETECTED=false
@@ -45,6 +59,10 @@ PREVIEW_MODE=false
 BUILD_STATE_FILE=""
 BUILD_PENDING_SNAPSHOT=""
 BUILD_JAVA_VERSION=""
+# 部署包生成统计，用于在无实际产出时给出明确提示
+DEPLOY_PACKAGE_CREATED=0
+DEPLOY_PACKAGE_REUSED=0
+DEPLOY_ASSEMBLY_SKIPPED=0
 CHANGE_BASE="${GIT_PREVIOUS_SUCCESSFUL_COMMIT:-}"
 MAVEN_SETTINGS="${MAVEN_SETTINGS:-}"
 MAVEN_EXTRA_PROFILES="${MAVEN_EXTRA_PROFILES:-}"
@@ -87,6 +105,8 @@ show_help() {
   -m, --module=<modules>   指定要构建的模块（支持逗号分隔的多个模块名，支持模糊匹配）
   -P, --profile=<profile>  指定 Maven profile（默认: dev）
   --offline           离线构建模式
+  --update-snapshots  强制检查依赖更新并重新构建（不能与 --offline 同用）
+  --package-format=<default|fatjar|zip|tar.gz|all>  选择项目 package-* profile
   --no-clean          跳过清理阶段
   --local-run         本地启动构建，不生成部署包（通常配合 -m、--install、--no-clean）
   --with-tests        执行测试
@@ -94,6 +114,7 @@ show_help() {
   --force-build       忽略成功快照，重新执行全量构建
   --change-base COMMIT 将指定 Git 基线后的变更纳入构建计划
   --settings FILE     指定 Maven settings.xml
+  --builder=<mvnd|mvn> 强制使用指定构建工具（默认: 自动探测，优先 mvnd）
   --threads=<num>     并行线程数（默认: 1C，显式参数优先生效）
   --verbose, -v       详细输出模式，实时显示完整 Maven 输出
   --list-modules      列出所有可用模块（默认）；配合 --format 输出可部署服务清单
@@ -131,7 +152,7 @@ readonly NC='\033[0m' # No Color
 
 # 日志函数
 log_info() {
-    echo -e "$(date '+%Y-%m-%d %H:%M:%S') ${GREEN}[INFO]${NC} $*"
+    echo -e "$(date '+%Y-%m-%d %H:%M:%S') ${GREEN}[INFO]${NC} $*" >&2
 }
 
 log_error() {
@@ -197,6 +218,19 @@ die() {
     FAILURE_REPORTED=true
     exit 1
 }
+metadata_available() { command -v python3 >/dev/null 2>&1 && [ -f "$BUILD_METADATA_SCRIPT" ]; }
+
+# 缺少 Python 3 或 build-metadata.py 时只降级、不中断；提示一次避免静默退化。
+warn_metadata_fallback() {
+    [ "${METADATA_FALLBACK_NOTIFIED:-false}" = true ] && return 0
+    METADATA_FALLBACK_NOTIFIED=true
+    if ! command -v python3 >/dev/null 2>&1; then
+        log_warn "未找到 python3，已降级为 Bash 依赖排序与全量构建；如需增量构建与精确排序请安装 Python 3"
+    elif [ ! -f "$BUILD_METADATA_SCRIPT" ]; then
+        log_warn "未找到构建元数据脚本 ${BUILD_METADATA_SCRIPT}，已降级为 Bash 依赖排序与全量构建"
+    fi
+}
+
 # 清理函数
 cleanup() {
     local exit_code=$?
@@ -205,7 +239,8 @@ cleanup() {
     if [ $exit_code -ne 0 ] && [[ "${FAILURE_REPORTED:-false}" != true ]]; then
         log_error "构建过程异常退出，退出码: $exit_code"
     fi
-    # 构建日志供失败诊断及耗时对比，按日志保留策略清理，不在退出时删除。
+    # 临时输出仅供本次构建分析；完整结果由调用方控制台保留。
+    if [ -n "${BUILD_LOG_FILE:-}" ] && [ -f "$BUILD_LOG_FILE" ]; then rm -f -- "$BUILD_LOG_FILE"; fi
 }
 
 # 设置信号处理
@@ -225,6 +260,7 @@ parse_arguments() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             --force-build) BUILD_FORCE=true; shift ;;
+            --update-snapshots) UPDATE_SNAPSHOTS=true; shift ;;
             --change-base|--settings|--profile|--module)
                 [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "参数 $1 缺少值"
                 case "$1" in
@@ -302,6 +338,13 @@ parse_arguments() {
                 VERBOSE_MODE=true
                 shift
                 ;;
+            --builder=*)
+                BUILDER_CHOICE="${1#--builder=}"
+                if [[ "$BUILDER_CHOICE" != "mvnd" && "$BUILDER_CHOICE" != "mvn" ]]; then
+                    die "无效的 --builder 值: ${BUILDER_CHOICE}。应为 mvnd 或 mvn"
+                fi
+                shift
+                ;;
             --threads=*)
                 local thread_value="${1#--threads=}"
                 # 验证线程参数格式（数字或带C后缀的格式）
@@ -368,9 +411,8 @@ parse_arguments() {
 }
 
 # 从 pom.xml 中提取模块列表到临时文件
-extract_modules_from_pom() {
-    local pom_file=$1
-    local temp_file=$2
+# 去掉 XML 注释，避免注释中的 <module>/<dependency> 被误判为真实配置。
+strip_xml_comments() {
     awk '
     BEGIN { in_comment = 0 }
     {
@@ -397,7 +439,13 @@ extract_modules_from_pom() {
                 }
             }
         }
-    }' "$pom_file" 2>/dev/null | grep -oE "<module>[^<]*</module>" | sed -E "s/<module>([^<]+)<\/module>/\1/" > "$temp_file" || true
+    }' "$1" 2>/dev/null
+}
+
+extract_modules_from_pom() {
+    local pom_file=$1
+    local temp_file=$2
+    strip_xml_comments "$pom_file" | grep -oE "<module>[^<]*</module>" | sed -E "s/<module>([^<]+)<\/module>/\1/" > "$temp_file" || true
 }
 
 collect_reactor_pom_files() {
@@ -513,7 +561,7 @@ list_available_modules() {
     local temp_file=$(mktemp)
 
     # 遍历所有包含模块的 pom.xml 文件并显示
-    for pom_file in "${pom_files[@]}"; do
+    for pom_file in ${pom_files[@]+"${pom_files[@]}"}; do
         local module_dir=$(dirname "$pom_file")
         local relative_path=""
         if [ "$module_dir" != "$PROJECT_ROOT_DIR" ]; then
@@ -577,7 +625,7 @@ collect_deployable_module_rows_unsorted() {
         return 0
     fi
 
-    for pom_file in "${pom_files[@]}"; do
+    for pom_file in ${pom_files[@]+"${pom_files[@]}"}; do
         local module_dir
         module_dir=$(dirname "$pom_file")
         local relative_path=""
@@ -610,11 +658,15 @@ collect_deployable_module_rows_unsorted() {
 }
 
 row_service_name() {
-    echo "$1" | awk -F '\t' '{print $3}'
+    local row=$1
+    row=${row#*$'\t'}; row=${row#*$'\t'}
+    printf '%s' "${row%%$'\t'*}"
 }
 
 row_module_path() {
-    echo "$1" | awk -F '\t' '{print $2}'
+    local row=$1
+    row=${row#*$'\t'}
+    printf '%s' "${row%%$'\t'*}"
 }
 
 service_api_artifact() {
@@ -624,6 +676,42 @@ service_api_artifact() {
     else
         echo "${service_name}-api"
     fi
+}
+
+# 读取 POM 的 groupId（含从 parent 继承的常见写法）
+pom_group_id() {
+    [ -f "$1" ] || return 0
+    awk 'BEGIN { RS="<"; FS=">" } $1=="groupId" { print $2; exit }' "$1"
+}
+
+# 提取真正参与编译/运行的直接依赖，输出 groupId|artifactId。
+# 排除 dependencyManagement（仅版本声明）、插件依赖，以及 test/provided/system 等 scope。
+pom_dependencies() {
+    local pom_file=$1
+    [ -f "$pom_file" ] || return 0
+    # 以 "<" 为记录分隔符，单行/多行 POM 都能正确切出 dependency 块。
+    # 先剥离 XML 注释，避免注释掉的依赖参与排序。
+    strip_xml_comments "$pom_file" | awk '
+        BEGIN { RS="<"; FS=">"; in_dm=0; in_plugin=0; in_dep=0; g=""; a=""; s="" }
+        {
+            tag=$1
+            if (tag == "dependencyManagement") { in_dm=1; next }
+            if (tag == "/dependencyManagement") { in_dm=0; next }
+            if (tag == "plugin") { in_plugin=1; next }
+            if (tag == "/plugin") { in_plugin=0; next }
+            if (in_dm || in_plugin) next
+            if (tag == "dependency") { in_dep=1; g=""; a=""; s=""; next }
+            if (tag == "/dependency") {
+                if (in_dep && a != "" && (s == "" || s == "compile" || s == "runtime")) print g "|" a
+                in_dep=0; next
+            }
+            if (!in_dep) next
+            val=$2; gsub(/[ \t\r\n]/, "", val)
+            if (tag == "groupId") g=val
+            else if (tag == "artifactId") a=val
+            else if (tag == "scope") s=val
+        }
+    '
 }
 
 row_runtime_dependencies() {
@@ -636,6 +724,10 @@ row_runtime_dependencies() {
     local pom_file="$PROJECT_ROOT_DIR/$module_path/pom.xml"
     [ -f "$pom_file" ] || return 0
 
+    local deps
+    deps=$(pom_dependencies "$pom_file") || return 0
+    [ -n "$deps" ] || return 0
+
     local candidate_row
     for candidate_row in "$@"; do
         local candidate_service
@@ -644,25 +736,53 @@ row_runtime_dependencies() {
 
         local api_artifact
         api_artifact=$(service_api_artifact "$candidate_service")
-        if grep -q "<artifactId>${api_artifact}</artifactId>" "$pom_file"; then
+        local candidate_pom="$PROJECT_ROOT_DIR/$(row_module_path "$candidate_row")/pom.xml"
+        local candidate_group=""
+        [ -f "$candidate_pom" ] && candidate_group=$(pom_group_id "$candidate_pom")
+
+        # 既识别 ${service}-api，也识别直接依赖对方服务 jar（与 Python 坐标匹配对齐）
+        local dep_group dep_artifact
+        while IFS='|' read -r dep_group dep_artifact; do
+            [ -n "$dep_artifact" ] || continue
+            if [ "$dep_artifact" != "$api_artifact" ] && [ "$dep_artifact" != "$candidate_service" ]; then
+                continue
+            fi
+            # groupId 显式声明且非 ${属性} 时须与候选服务一致，避免跨 group 同名误判
+            if [ -n "$dep_group" ] && [ -n "$candidate_group" ] && [[ "$dep_group" != \$\{* ]] && [ "$dep_group" != "$candidate_group" ]; then
+                continue
+            fi
             echo "$candidate_service"
-        fi
+            break
+        done <<< "$deps"
     done
 }
 
-collect_deployable_module_rows() {
+# Bash 兜底排序：识别 compile/runtime 的 ${service}-api 与同坐标服务 jar，
+# 校验 groupId 并排除 dependencyManagement / 插件依赖 / test / provided。
+# 能力仍弱于 build-metadata.py（无传递闭包、不解析动态 profile 与属性），
+# 用于 Python 3 或 build-metadata.py 缺失、以及 Python 排序失败时保证仍可打包。
+sort_deployable_module_rows_bash() {
     local raw_rows=()
+    local row
     while IFS= read -r row; do
         [ -n "$row" ] && raw_rows+=("$row")
-    done < <(collect_deployable_module_rows_unsorted)
+    done
+    [ ${#raw_rows[@]} -gt 0 ] || return 0
 
     local all_services=" "
-    local row
     for row in "${raw_rows[@]}"; do
         all_services+="$(row_service_name "$row") "
     done
 
-    local remaining=("${raw_rows[@]}")
+    # 每个服务的 POM 只解析一次，避免每轮拓扑迭代重复启动 awk/grep。
+    local dep_cache=()
+    for row in "${raw_rows[@]}"; do
+        dep_cache+=("$(row_runtime_dependencies "$row" "${raw_rows[@]}" | tr '\n' ' ')")
+    done
+
+    local remaining=()
+    local idx
+    for idx in "${!raw_rows[@]}"; do remaining+=("$idx"); done
     local emitted_rows=()
     local emitted_services=" "
 
@@ -670,35 +790,37 @@ collect_deployable_module_rows() {
         local next_remaining=()
         local progressed=false
 
-        for row in "${remaining[@]}"; do
+        for idx in "${remaining[@]}"; do
+            row="${raw_rows[$idx]}"
             local ready=true
             local dep
-            while IFS= read -r dep; do
-                [ -z "$dep" ] && continue
+            for dep in ${dep_cache[$idx]}; do
                 if [[ "$all_services" == *" $dep "* ]] && [[ "$emitted_services" != *" $dep "* ]]; then
                     ready=false
                     break
                 fi
-            done < <(row_runtime_dependencies "$row" "${raw_rows[@]}")
+            done
 
             if [ "$ready" = true ]; then
                 emitted_rows+=("$row")
                 emitted_services+="$(row_service_name "$row") "
                 progressed=true
             else
-                next_remaining+=("$row")
+                next_remaining+=("$idx")
             fi
         done
 
         if [ "$progressed" = false ]; then
-            if [ ${#next_remaining[@]} -gt 0 ]; then
-                emitted_rows+=("${next_remaining[@]}")
-            fi
-            break
+            local cycle_services=""
+            for idx in "${next_remaining[@]}"; do
+                cycle_services+="$(row_service_name "${raw_rows[$idx]}") "
+            done
+            log_error "服务依赖存在环（涉及: ${cycle_services% }），无法生成安全的启动顺序"
+            return 1
         fi
 
         if [ ${#next_remaining[@]} -gt 0 ]; then
-            remaining=("${next_remaining[@]}")
+            remaining=(${next_remaining[@]+"${next_remaining[@]}"})
         else
             break
         fi
@@ -707,8 +829,31 @@ collect_deployable_module_rows() {
     local order=0
     for row in "${emitted_rows[@]}"; do
         order=$((order + 1))
-        printf '%s\t%s\t%s\t%s\n' "$order" "$(row_module_path "$row")" "$(row_service_name "$row")" "$(echo "$row" | awk -F '\t' '{print $4}')"
+        printf '%s\t%s\t%s\t%s\n' "$order" "$(row_module_path "$row")" "$(row_service_name "$row")" "${row##*$'\t'}"
     done
+}
+
+collect_deployable_module_rows() {
+    if metadata_available; then
+        local unsorted sorted sort_err
+        unsorted=$(collect_deployable_module_rows_unsorted) || return 1
+        sort_err=$(mktemp)
+        if sorted=$(printf '%s\n' "$unsorted" | python3 -B "$BUILD_METADATA_SCRIPT" sort "$PROJECT_ROOT_DIR" "$MAVEN_PROFILE" "$MAVEN_EXTRA_PROFILES" 2>"$sort_err"); then
+            rm -f "$sort_err"
+            printf '%s\n' "$sorted"
+            return 0
+        fi
+        # Python 的 traceback 对用户没有价值，只保留最后一条错误信息用于排查。
+        local sort_reason
+        sort_reason=$(grep -v '^[[:space:]]*$' "$sort_err" | tail -n 1 || true)
+        rm -f "$sort_err"
+        # 工具可用时，数据与排序错误必须中止，避免降级掩盖依赖环或坐标冲突。
+        log_error "无法计算服务依赖顺序: ${sort_reason:-元数据排序失败}"
+        return 1
+    fi
+
+    warn_metadata_fallback
+    collect_deployable_module_rows_unsorted | sort_deployable_module_rows_bash
 }
 
 # 预览构建命令
@@ -756,20 +901,20 @@ check_java_version() {
         die "未检测到 Java 运行时环境。请确保 Java 已正确安装并配置 PATH。"
     fi
 
-    if ! "$java_command" -version >/dev/null 2>&1; then
+    local version_output
+    if ! version_output=$("$java_command" -version 2>&1); then
         die "未检测到有效的 Java 运行时环境 (或仅存在 macOS 默认存根)。请确保 JDK 已正确安装并配置 PATH。"
     fi
 
-    local current_raw
-    current_raw=$("$java_command" -version 2>&1 | grep -E "(openjdk version|java version)" | awk -F'"' '{print $2}' | head -1 || true)
-
-    local current_version
-    current_version=$(echo "$current_raw" | awk -F. '{ if ($1 == "1") print $2; else print $1 }')
+    local current_raw="" java_version_pattern='(openjdk|java) version "([^"]+)"'
+    if [[ "$version_output" =~ $java_version_pattern ]]; then current_raw="${BASH_REMATCH[2]}"; fi
+    local current_version="${current_raw%%.*}"
+    if [ "$current_version" = 1 ]; then current_version="${current_raw#*.}"; current_version="${current_version%%.*}"; fi
     BUILD_JAVA_VERSION="$current_raw"
 
     local required_version=""
     local required_version_property=""
-    if [ -f "$PROJECT_ROOT_DIR/pom.xml" ]; then
+    if ! metadata_available && [ -f "$PROJECT_ROOT_DIR/pom.xml" ]; then
         # 同时支持 Spring Boot 常用的 java.version 和 Maven 编译属性。
         # 不使用 grep 管道：未匹配时 grep 返回 1，在 pipefail + set -e 下
         # 会让打包在真正执行 Maven 前异常退出。
@@ -805,7 +950,15 @@ check_java_version() {
         die "无法检测 Java 版本"
     fi
 
-    required_version=$(printf '%s' "$required_version" | awk -F. '{if ($1=="1") print $2; else print $1}')
+    if [[ "$required_version" = 1.* ]]; then required_version="${required_version#*.}"; fi
+    if metadata_available && [ -f "$PROJECT_ROOT_DIR/pom.xml" ]; then
+        local requirements boot_version
+        requirements=$(python3 -B "$BUILD_METADATA_SCRIPT" java-requirements "$PROJECT_ROOT_DIR/pom.xml" "$MAVEN_PROFILE" "$MAVEN_EXTRA_PROFILES" "$MAVEN_SETTINGS") || die '无法解析项目的 Java / Spring Boot 兼容性配置'
+        IFS=$'\t' read -r required_version boot_version <<< "$requirements"
+        [ "$required_version" != 0 ] || required_version=""
+        required_version_property='POM / Spring Boot 最低 JDK'
+        [ "$boot_version" = - ] || log_debug "Spring Boot: ${boot_version}；构建 JDK: ${current_raw}"
+    fi
     if [[ -n "$required_version" && ! "$required_version" =~ ^[0-9]+$ ]]; then
         log_warn "POM Java 版本需要 Maven 解析，交由构建器校验"
         required_version=""
@@ -838,38 +991,38 @@ get_os_type() {
     esac
 }
 
-is_mvnd_usable() {
-    local mvnd_bin=$1
-    local probe_log probe_pid probe_status=1
-    probe_log=$(mktemp)
-    "$mvnd_bin" --version >"$probe_log" 2>&1 &
-    probe_pid=$!
-    for _probe_wait in {1..5}; do
-        kill -0 "$probe_pid" 2>/dev/null || break
-        sleep 1
-    done
-    if kill -0 "$probe_pid" 2>/dev/null; then
-        kill -TERM "$probe_pid" 2>/dev/null || true
-        sleep 0.2
-        kill -KILL "$probe_pid" 2>/dev/null || true
-        wait "$probe_pid" 2>/dev/null || true
-        probe_status=124
-        log_warn "mvnd 版本检测超过 5 秒，停止等待并回退"
-    else
-        if wait "$probe_pid"; then probe_status=0; else probe_status=$?; fi
-    fi
-    if [ "$probe_status" -ne 0 ]; then
-        log_warn "mvnd 不可用（退出码: $probe_status 或检测超时），诊断日志: $probe_log"
-    else
-        rm -f "$probe_log"
-    fi
-    return "$probe_status"
-}
-
 # 检查和安装 mvnd
 setup_maven_daemon() {
     log_debug "配置 Maven 构建工具..."
-    # run.sh 已选择并验证工具路径；不重复探测 mvnd，不重新选择另一套工具。
+
+    # --builder 显式指定时跳过自动探测
+    if [ -n "$BUILDER_CHOICE" ]; then
+        case "$BUILDER_CHOICE" in
+            mvnd)
+                local candidate
+                for candidate in "$MVND_DIR/bin/mvnd" "${MVND_HOME:-}/bin/mvnd"; do
+                    [ -x "$candidate" ] && { BUILD_COMMAND="$candidate"; log_debug "使用 mvnd (--builder): $BUILD_COMMAND"; return 0; }
+                done
+                command -v mvnd >/dev/null 2>&1 && { BUILD_COMMAND="mvnd"; log_debug "使用 mvnd (--builder): $BUILD_COMMAND"; return 0; }
+                die "--builder=mvnd 但未找到 mvnd，请先安装或改用 --builder=mvn"
+                ;;
+            mvn)
+                if command -v mvn >/dev/null 2>&1; then
+                    BUILD_COMMAND="mvn"
+                    log_debug "使用 Maven (--builder): $BUILD_COMMAND"
+                    return 0
+                fi
+                if [ -n "${MAVEN_HOME:-}" ] && [ -x "$MAVEN_HOME/bin/mvn" ]; then
+                    BUILD_COMMAND="$MAVEN_HOME/bin/mvn"
+                    log_debug "使用 MAVEN_HOME Maven (--builder): $BUILD_COMMAND"
+                    return 0
+                fi
+                die "--builder=mvn 但未找到 mvn，请先安装或改用 --builder=mvnd"
+                ;;
+        esac
+    fi
+
+    # 调用方已通过 MAVEN_COMMAND 指定工具时，直接校验并使用该工具。
     if [ -n "${MAVEN_COMMAND:-}" ] && [ "$MAVEN_COMMAND" != auto ]; then
         BUILD_COMMAND=$(command -v "$MAVEN_COMMAND" 2>/dev/null || true)
         [ -n "$BUILD_COMMAND" ] && [ -x "$BUILD_COMMAND" ] || die "MAVEN_COMMAND 不可执行"
@@ -885,11 +1038,9 @@ setup_maven_daemon() {
         [ -x "$candidate" ] || continue
         [[ "$seen" != *"|$candidate|"* ]] || continue
         seen="$seen$candidate|"
-        if is_mvnd_usable "$candidate"; then
-            BUILD_COMMAND="$candidate"
-            log_debug "使用 mvnd: $BUILD_COMMAND"
-            return 0
-        fi
+        BUILD_COMMAND="$candidate"
+        log_debug "使用 mvnd: $BUILD_COMMAND"
+        return 0
     done
 
     # Maven 可用时不自动安装 mvnd，避免默认打包触发额外下载；显式 USE_MVND=true 时才尝试安装。
@@ -897,10 +1048,10 @@ setup_maven_daemon() {
         log_info "尝试安装 mvnd..."
         if bash "$MVND_INSTALL_SCRIPT" --dir "$MVND_DIR" --skip-shell-config --non-interactive; then
             # 重新检查
-            if [ -x "$MVND_DIR/bin/mvnd" ] && is_mvnd_usable "$MVND_DIR/bin/mvnd"; then
+            if [ -x "$MVND_DIR/bin/mvnd" ]; then
                 BUILD_COMMAND="$MVND_DIR/bin/mvnd"
                 return 0
-            elif command -v mvnd >/dev/null 2>&1 && is_mvnd_usable "mvnd"; then
+            elif command -v mvnd >/dev/null 2>&1; then
                 BUILD_COMMAND="mvnd"
                 log_info "mvnd 安装成功"
                 return 0
@@ -1015,28 +1166,6 @@ project_has_common_modules() {
 
 get_artifact_id_from_pom() {
     awk 'BEGIN {RS="<"; FS=">"} $1=="parent" {parent=1} $1=="/parent" {parent=0; next} !parent && $1=="artifactId" {print $2; exit}' "$1"
-}
-
-# 读取 pom 的 <name>（Reactor Summary 显示的模块名）。未显式声明时 Maven 默认 name=artifactId。
-get_name_from_pom() {
-    local pom_file=$1
-    local name
-    name=$(awk '
-        /<parent>/ { in_parent=1 }
-        /<\/parent>/ { in_parent=0; next }
-        !in_parent && match($0, /<name>[^<]+<\/name>/) {
-            value=$0
-            sub(/.*<name>/, "", value)
-            sub(/<\/name>.*/, "", value)
-            print value
-            exit
-        }
-    ' "$pom_file")
-    if [ -z "$name" ]; then
-        get_artifact_id_from_pom "$pom_file"
-    else
-        echo "$name"
-    fi
 }
 
 # 查找所有包含模块定义的 pom.xml 文件
@@ -1199,7 +1328,7 @@ find_matching_modules() {
 
     # -pl 仅选聚合 POM 不会构建其子模块，必须显式展开声明的 reactor。
     local expanded module
-    expanded=$(for module in "${matched_modules[@]}"; do expand_selected_module_path "$module" || exit 1; done) || return 1
+    expanded=$(for module in ${matched_modules[@]+"${matched_modules[@]}"}; do expand_selected_module_path "$module" || exit 1; done) || return 1
     local joined_modules
     joined_modules=$(printf '%s\n' "$expanded" | awk 'NF && !seen[$0]++' | paste -sd ',' -)
     log_debug "最终匹配到的去重模块列表: '$joined_modules'"
@@ -1252,7 +1381,8 @@ build_maven_command() {
     else
         maven_args+=("package")
     fi
-    maven_args+=("-B" "-ntp")
+    maven_args+=("-B" "-ntp" "-e")
+    if [ "$UPDATE_SNAPSHOTS" = true ]; then maven_args+=("-U"); fi
 
     # 跳过测试
     if [[ "$SKIP_TESTS" == true ]]; then
@@ -1308,6 +1438,7 @@ build_maven_command() {
 
 # 设置构建环境
 setup_build_environment() {
+    if [ "$OFFLINE_MODE" = true ] && [ "$UPDATE_SNAPSHOTS" = true ]; then die '--offline 不能与 --update-snapshots 同用'; fi
     local quiet_config="${1:-false}"
 
     # 检查项目根目录
@@ -1338,18 +1469,12 @@ setup_build_environment() {
     log_debug "并行线程: $PARALLEL_THREADS"
 }
 
-# 显示构建失败摘要
-print_build_failure_excerpt() {
+# 显示完整失败输出，保留异常上下文及所有原因链。
+print_build_failure_output() {
     local log_file=$1
 
-    log_error "=== 构建错误摘要 ==="
-    if grep -E "^\[ERROR\]|Exception in thread|BUILD FAILURE|Failed to execute goal|Compilation failure|Could not resolve|Could not transfer|Non-resolvable|No tests matching pattern" "$log_file" >/dev/null 2>&1; then
-        grep -E "^\[ERROR\]|Exception in thread|BUILD FAILURE|Failed to execute goal|Compilation failure|Could not resolve|Could not transfer|Non-resolvable|No tests matching pattern" "$log_file" \
-            | tail -n 80 >&2 || true
-    else
-        log_error "未匹配到标准错误行，输出日志末尾:"
-        tail -n 80 "$log_file" >&2 || true
-    fi
+    log_error "=== 完整构建输出 ==="
+    cat "$log_file" >&2
 }
 
 print_reactor_summary() {
@@ -1397,114 +1522,9 @@ detect_changed_modules() {
     DYNAMIC_CHANGED_MODULES=()
     DYNAMIC_CHANGES_RESULT=1
     # 无 Python 时仍可构建，只禁用增量跳过，避免引入自动安装行为。
-    command -v python3 >/dev/null 2>&1 || return 0
+    metadata_available || return 0
     local plan rest mode module
-    plan=$(python3 - "$PROJECT_ROOT_DIR" "$HOME" "$MAVEN_PROFILE" "$BUILD_COMMAND" "$BUILD_JAVA_VERSION" "$SKIP_TESTS" "$FLATTEN_SKIP" "$INSTALL_MODE" "$LOCAL_RUN" "$OFFLINE_MODE" "$MAVEN_SETTINGS" "$MAVEN_EXTRA_PROFILES" "$CHANGE_BASE" <<'PY'
-import hashlib
-import json
-import os
-from pathlib import Path
-import subprocess
-import sys
-import xml.etree.ElementTree as ET
-
-root = Path(sys.argv[1]).resolve()
-home = Path(sys.argv[2]).resolve()
-context = list(sys.argv[3:13]) + [os.environ.get('MAVEN_OPTS', '')]
-change_base = sys.argv[13]
-digest = lambda data: hashlib.sha256(data).hexdigest()
-models = {}
-def read_pom(folder):
-    path = folder / 'pom.xml'
-    if not path.is_file() or folder in models:
-        return
-    tree = ET.parse(path).getroot()
-    for item in tree.iter():
-        item.tag = item.tag.split('}')[-1]
-    models[folder] = tree
-    for item in tree.findall('./modules/module'):
-        read_pom((folder / (item.text or '')).resolve())
-def fingerprint(paths):
-    result = hashlib.sha256()
-    for path in sorted(set(paths)):
-        if path.is_file():
-            result.update(str(path.relative_to(root)).encode())
-            result.update(b'\0' + path.read_bytes() + b'\0')
-    return result.hexdigest()
-try:
-    read_pom(root)
-    if not models:
-        raise ValueError('no reactor')
-    if any(tree.findall('./profiles/profile/modules/module') for tree in models.values()):
-        # 活跃 profile 由 Maven 决定；无法完整建模时不跳过构建。
-        raise ValueError('profile-specific reactor')
-    config = [folder / 'pom.xml' for folder in models]
-    for name in ('.mvn', 'settings.xml', 'package.sh', 'start.sh', 'stop.sh', 'status.sh', 'skywalking-agent.sh', 'scripts/java-app'):
-        path = root / name
-        config.extend(path.rglob('*') if path.is_dir() else [path])
-    signature = digest((json.dumps(context) + fingerprint(config)).encode())
-    if sys.argv[11] and Path(sys.argv[11]).is_file():
-        signature = digest((signature + digest(Path(sys.argv[11]).read_bytes())).encode())
-    for path in (home / '.m2/settings.xml', home / '.m2/toolchains.xml', Path(os.environ.get('MAVEN_GLOBAL_SETTINGS', '/nonexistent'))):
-        if path.is_file():
-            signature = digest((signature + str(path) + digest(path.read_bytes())).encode())
-    tool = Path(sys.argv[4])
-    if tool.is_file():
-        signature = digest((signature + str(tool.stat().st_mtime_ns) + str(tool.stat().st_size)).encode())
-    modules = {}
-    ids = {}
-    dependencies = {}
-    missing = set()
-    for folder, tree in models.items():
-        if tree.findall('./modules/module') or tree.findtext('packaging', 'jar') == 'pom':
-            continue
-        name = str(folder.relative_to(root))
-        ids[tree.findtext('artifactId', folder.name)] = name
-        dependencies[name] = {item.text for item in tree.findall('./dependencies/dependency/artifactId')}
-        sources = list((folder / 'src').rglob('*')) + [folder / 'pom.xml']
-        modules[name] = fingerprint(sources)
-        target = folder / 'target'
-        artifacts = [p for pattern in ('*.jar', '*.war') for p in target.glob(pattern) if not p.name.endswith(('-sources.jar', '-javadoc.jar', '.original'))]
-        if not artifacts or (sys.argv[9] == 'true' and not (target / 'classes').is_dir()):
-            missing.add(name)
-    snapshot = {'context': signature, 'modules': modules}
-    key = digest(str(root).encode())
-    state = home / '.cache/ops/java-build' / key / (digest(json.dumps(context).encode()) + '.json')
-    previous = {}
-    try:
-        previous = json.loads(state.read_text())
-    except (OSError, ValueError):
-        pass
-    changed = {name for name, value in modules.items() if previous.get('modules', {}).get(name) != value} | missing
-    full = previous.get('context') != signature or set(previous.get('modules', {})) != set(modules)
-    if change_base:
-        try:
-            if change_base.startswith('-'):
-                raise ValueError('invalid base')
-            paths = subprocess.check_output(['git', '-C', str(root), 'diff', '--name-only', '-z', change_base, 'HEAD', '--'], stderr=subprocess.DEVNULL).decode().split('\0')
-            for path in filter(None, paths):
-                owners = [name for name in modules if name == '.' or path.startswith(name + '/')]
-                if not owners or path.endswith('pom.xml'):
-                    full = True
-                changed.update(owners)
-        except (OSError, ValueError, subprocess.CalledProcessError):
-            full = True
-    while True:
-        consumers = {name for name, deps in dependencies.items() if any(ids.get(dep) in changed for dep in deps)}
-        expanded = changed | consumers
-        if expanded == changed:
-            break
-        changed = expanded
-    print(state)
-    print(json.dumps(snapshot, sort_keys=True))
-    print('all' if full else 'changed' if changed else 'unchanged')
-    if not full:
-        print('\n'.join(sorted(changed)))
-except (OSError, ValueError, ET.ParseError):
-    # 不能可靠判断时只回退全量构建，不写状态。
-    print('\n\nall')
-PY
-) || return 0
+    plan=$(python3 -B "$BUILD_METADATA_SCRIPT" plan "$PROJECT_ROOT_DIR" "$HOME" "$MAVEN_PROFILE" "$BUILD_COMMAND" "$BUILD_JAVA_VERSION" "$SKIP_TESTS" "$FLATTEN_SKIP" "$INSTALL_MODE" "$LOCAL_RUN" "$OFFLINE_MODE" "$MAVEN_SETTINGS" "$MAVEN_EXTRA_PROFILES" "$CHANGE_BASE" "$UPDATE_SNAPSHOTS") || return 0
     BUILD_STATE_FILE="${plan%%$'\n'*}"
     rest="${plan#*$'\n'}"
     BUILD_PENDING_SNAPSHOT="${rest%%$'\n'*}"
@@ -1522,12 +1542,13 @@ PY
 }
 
 commit_build_snapshot() {
+    metadata_available || return 0
     [ "$BUILD_EXECUTED" = true ] && [ -z "$TARGET_MODULE" ] && [ -n "$BUILD_PENDING_SNAPSHOT" ] && [ -n "$BUILD_STATE_FILE" ] || return 0
     local state_dir temp
     state_dir=$(dirname "$BUILD_STATE_FILE")
     mkdir -p "$state_dir" || return 1
     temp=$(mktemp "$state_dir/.snapshot.XXXXXX") || return 1
-    if ! printf '%s\n' "$BUILD_PENDING_SNAPSHOT" > "$temp" || ! mv "$temp" "$BUILD_STATE_FILE"; then
+    if ! printf '%s\n' "$BUILD_PENDING_SNAPSHOT" | python3 -B "$BUILD_METADATA_SCRIPT" snapshot "$PROJECT_ROOT_DIR" > "$temp" || ! mv "$temp" "$BUILD_STATE_FILE"; then
         rm -f "$temp"; return 1
     fi
 }
@@ -1549,7 +1570,7 @@ execute_build() {
     # 动态变更检测先行：detect_changed_modules 幂等，此处首次调用会真正检测。
     # build_maven_command 内部也会调用（幂等），但这里先调用以便提前判断是否跳过。
     if [ -z "$TARGET_MODULE" ]; then detect_changed_modules; fi
-    if [ "$BUILD_FORCE" = true ]; then DYNAMIC_CHANGES_RESULT=1; DYNAMIC_CHANGED_MODULES=(); fi
+    if [ "$BUILD_FORCE" = true ] || [ "$UPDATE_SNAPSHOTS" = true ]; then DYNAMIC_CHANGES_RESULT=1; DYNAMIC_CHANGED_MODULES=(); fi
 
     # 无变更模块（DYNAMIC_CHANGES_RESULT=0 且数组空）→ 跳过 Maven 构建，直接复用现有产物。
     # 首次运行（DYNAMIC_CHANGES_RESULT=1）或变更模块存在时正常构建。
@@ -1560,26 +1581,22 @@ execute_build() {
 
     local maven_command
     # 在当前 shell 组装参数数组，避免路径含空格时字符串拆分破坏命令。
-    local build_log_dir="${LOG_HOME:-$PROJECT_ROOT_DIR/logs}"
-    mkdir -p "$build_log_dir"
-    build_log_dir=$(cd "$build_log_dir" && pwd -P) || die '无法解析构建日志目录'
-    BUILD_LOG_FILE=$(mktemp "$build_log_dir/build-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+    BUILD_LOG_FILE=$(mktemp "${TMPDIR:-/tmp}/java-build.XXXXXX") || die '无法创建构建临时文件'
     build_maven_command > "$BUILD_LOG_FILE"
     maven_command=$(head -n 1 "$BUILD_LOG_FILE")
     log_debug "开始构建: $maven_command"
-    log_debug "完整构建日志: $BUILD_LOG_FILE"
 
     # 切换到项目根目录
     cd "$PROJECT_ROOT_DIR" || die "无法切换到项目目录: $PROJECT_ROOT_DIR"
 
-    # 持久保存日志；正常输出只打印进度，失败时可直接查看完整文件。
-    log_debug "构建日志将保存在: $BUILD_LOG_FILE"
+    # 安静模式输出进度，失败时完整回放；详细模式直接实时输出。
 
     local build_start_time
     build_start_time=$(date +%s)
     local maven_exit_code
 
     CMD_ARRAY=("$BUILD_COMMAND" "${MAVEN_BUILD_ARGS[@]}")
+    log_info "执行构建命令: ${CMD_ARRAY[*]}"
     set +e
     if [[ "$VERBOSE_MODE" == true ]]; then
         "${CMD_ARRAY[@]}" 2>&1 | tee -a "$BUILD_LOG_FILE"
@@ -1617,9 +1634,8 @@ execute_build() {
         if [ "$maven_exit_code" -eq 0 ]; then maven_exit_code=1; fi
         log_error "构建失败（退出码: ${maven_exit_code}，耗时: ${build_duration}s）"
         if [[ "$VERBOSE_MODE" != true ]]; then
-            print_build_failure_excerpt "$BUILD_LOG_FILE"
+            print_build_failure_output "$BUILD_LOG_FILE"
         fi
-        log_error "完整构建日志: $BUILD_LOG_FILE"
         FAILURE_REPORTED=true
         return "$maven_exit_code"
     fi
@@ -1634,32 +1650,14 @@ execute_build() {
 
 # 分析构建输出并更新依赖配置文件
 analyze_build_output() {
-    if [ -n "$TARGET_MODULE" ]; then
-        log_debug "指定了模块构建，跳过依赖配置文件更新"
-        return 0
-    fi
-
-    log_debug "分析构建输出并更新依赖配置文件..."
-    
-    # 跳过构建（复用产物）时无构建日志，直接跳过依赖分析，不打 WARN（预期行为）
-    if [ "${BUILD_EXECUTED:-false}" != "true" ]; then
-        log_debug "未执行 Maven 构建（跳过构建复用产物），跳过依赖分析"
-        return 0
-    fi
-
-    if [ ! -f "${BUILD_LOG_FILE:-}" ]; then
-        log_warn "找不到构建日志文件，跳过依赖分析"
-        return 0
-    fi
-
-    # 从构建日志文件中提取构建顺序
-    build_order=$(extract_build_order_from_log)
-
-    if [ -n "$build_order" ]; then
-        write_dependency_file "$build_order"
-    else
-        log_warn "未能提取构建顺序"
-    fi
+    # 服务顺序只由项目结构决定，与本次是否真正执行 Maven、是否指定模块无关：
+    # 复用产物、命中成功快照或增量构建时同样校验，避免启停脚本读到过期顺序。
+    log_debug "校验服务依赖顺序文件（与是否执行 Maven 无关）..."
+    generate_dependency_file false || {
+        local status=$?
+        log_error "服务依赖顺序校验失败，保留现有文件并停止打包"
+        return "$status"
+    }
 }
 
 find_module_dir_by_artifact() {
@@ -1669,7 +1667,7 @@ find_module_dir_by_artifact() {
 
     collect_reactor_pom_files "$PROJECT_ROOT_DIR/pom.xml" reactor_poms
 
-    for parent_pom in "${reactor_poms[@]}"; do
+    for parent_pom in ${reactor_poms[@]+"${reactor_poms[@]}"}; do
         local parent_dir temp_file
         parent_dir=$(dirname "$parent_pom")
         temp_file=$(mktemp)
@@ -1729,27 +1727,9 @@ find_boot_jar_for_module() {
         case "$(basename "$candidate")" in original-*|*-sources.jar|*-javadoc.jar|*-tests.jar) continue ;; esac
         candidates+=("$candidate")
     done
-    if [ -n "$version" ] && command -v python3 >/dev/null 2>&1; then
+    if [ -n "$version" ] && metadata_available; then
         local confirmed
-        confirmed=$(python3 - "$artifact_id" "$version" "${candidates[@]+"${candidates[@]}"}" <<'PY'
-import sys, zipfile
-matches = []
-for path in sys.argv[3:]:
-    try:
-        with zipfile.ZipFile(path) as archive:
-            for entry in archive.infolist():
-                if not entry.filename.endswith('/pom.properties') or entry.file_size > 65536:
-                    continue
-                values = dict(line.split('=', 1) for line in archive.read(entry).decode('utf-8').splitlines() if '=' in line and not line.startswith('#'))
-                if values.get('artifactId') == sys.argv[1] and values.get('version') == sys.argv[2]:
-                    matches.append(path)
-                    break
-    except (OSError, ValueError, UnicodeError, zipfile.BadZipFile):
-        pass
-if len(matches) == 1:
-    print(matches[0])
-PY
-) || return 1
+        confirmed=$(python3 -B "$BUILD_METADATA_SCRIPT" jar "$artifact_id" "$version" "${candidates[@]+"${candidates[@]}"}") || return 1
         if [ -n "$confirmed" ]; then printf '%s\n' "$confirmed"; return 0; fi
     fi
     # 不猜版本或使用文件时间选择旧包；标准构建优先采用 Maven 写出的坐标。
@@ -1800,25 +1780,13 @@ create_boot_deploy_package() {
         runtime_script=$(find_runtime_script "$script_name")
         [ -z "$runtime_script" ] || runtime_inputs+=("$runtime_script")
     done
-    if command -v python3 >/dev/null 2>&1; then
-        input_signature=$(python3 - "$jar_file" "$module_dir" "${runtime_inputs[@]+"${runtime_inputs[@]}"}" <<'PY'
-import hashlib
-from pathlib import Path
-import sys
-jar, module = Path(sys.argv[1]), Path(sys.argv[2])
-paths = [jar, module / '.env'] + [Path(p) for p in sys.argv[3:]]
-classes = module / 'target/classes'
-paths += [p for p in classes.glob('*') if p.suffix in ('.yaml', '.yml', '.xml', '.properties')]
-for directory in (classes / 'mapper', module / 'src/main/resources/fonts', module / 'src/main/resources/images', module / 'src/main/resources/defaultImages'):
-    paths += list(directory.rglob('*'))
-value = hashlib.sha256()
-for path in sorted(set(paths)):
-    if path.is_file():
-        value.update(str(path).encode() + b'\0' + path.read_bytes() + b'\0')
-print(value.hexdigest())
-PY
-) || return 1
-        if [ -f "$package_file" ] && [ -f "$receipt" ] && [ "$(cat "$receipt")" = "$input_signature" ]; then return 0; fi
+    if metadata_available; then
+        input_signature=$(python3 -B "$BUILD_METADATA_SCRIPT" signature "$jar_file" "$module_dir" "${runtime_inputs[@]+"${runtime_inputs[@]}"}") || return 1
+        if [ -f "$package_file" ] && [ -f "$receipt" ] && [ "$(cat "$receipt")" = "$input_signature" ]; then
+            DEPLOY_PACKAGE_REUSED=$((DEPLOY_PACKAGE_REUSED + 1))
+            log_debug "部署包输入未变化，复用现有产物: ${package_file#"$PROJECT_ROOT_DIR"/}"
+            return 0
+        fi
     fi
 
     stage_dir=$(mktemp -d)
@@ -1866,37 +1834,230 @@ PY
     fi
     rm -rf "$stage_dir"
     if [ -n "$input_signature" ]; then printf '%s\n' "$input_signature" > "$receipt" || return 1; fi
+    DEPLOY_PACKAGE_CREATED=$((DEPLOY_PACKAGE_CREATED + 1))
     local rel_package_file="${package_file#$PROJECT_ROOT_DIR/}"; log_info "已生成部署包: ./$rel_package_file"
 }
 
+# 删除过期的依赖顺序文件（服务数不足或已无部署需求时）
+remove_dependency_file() {
+    [ -f "$DEP_FILE" ] || return 0
+    if rm -f "$DEP_FILE"; then
+        log_info "已删除过期的服务依赖顺序文件: ${DEP_FILE#"$PROJECT_ROOT_DIR"/}"
+    else
+        log_warn "删除过期服务依赖顺序文件失败: $DEP_FILE"
+        return 1
+    fi
+}
+
+# 项目结构指纹：全部 POM 内容 + 模块目录清单 + 排序算法/脚本内容。不依赖 Python，
+# 缺 build-metadata.py 时同样能判断顺序文件是否已过期。脚本或算法更新后旧文件自动失效。
+structure_fingerprint() {
+    if [ -n "${STRUCTURE_FINGERPRINT_CACHE:-}" ]; then
+        printf '%s\n' "$STRUCTURE_FINGERPRINT_CACHE"
+        return 0
+    fi
+    local hash_cmd=() f
+    if command -v shasum >/dev/null 2>&1; then hash_cmd=(shasum -a 256)
+    elif command -v sha256sum >/dev/null 2>&1; then hash_cmd=(sha256sum)
+    else hash_cmd=(cksum); fi
+    STRUCTURE_FINGERPRINT_CACHE=$({
+        printf '\n--- order-format: %s ---\n' "$SERVICE_ORDER_FORMAT_VERSION"
+        for f in "$SCRIPT_SELF" "$BUILD_METADATA_SCRIPT"; do
+            [ -f "$f" ] || continue
+            printf '\n--- algorithm: %s ---\n' "$(basename "$f")"
+            cat "$f" 2>/dev/null
+        done
+        find "$PROJECT_ROOT_DIR" -type f -name pom.xml ! -path '*/target/*' -print 2>/dev/null | sort | while IFS= read -r f; do
+            printf '\n--- %s ---\n' "${f#"$PROJECT_ROOT_DIR"/}"
+            cat "$f" 2>/dev/null
+        done
+        find "$PROJECT_ROOT_DIR" -mindepth 1 -maxdepth 3 -type d ! -path '*/target*' ! -path '*/.git*' -print 2>/dev/null | sort
+    } | "${hash_cmd[@]}" | awk '{print $1}')
+    printf '%s\n' "$STRUCTURE_FINGERPRINT_CACHE"
+}
+
+dependency_file_is_current() {
+    [ -f "$DEP_FILE" ] || return 1
+    local recorded current
+    recorded=$(awk -F ': ' '/^# structure-fingerprint: / { print $2; exit }' "$DEP_FILE")
+    [ -n "$recorded" ] || return 1
+    current=$(structure_fingerprint) || return 1
+    [ "$recorded" = "$current" ]
+}
+
+# 在子 shell 中加载人工顺序文件，避免污染当前 shell。
+# 输出两段文本：先每行一个服务名，遇到标记行后每行一个模块路径。
+read_override_arrays() {
+    (
+        # shellcheck disable=SC1090
+        . "$DEP_FILE_OVERRIDE" >/dev/null 2>&1 || exit 1
+        printf '%s\n' "${SERVICE_DEPENDENCY_ORDER[@]+"${SERVICE_DEPENDENCY_ORDER[@]}"}"
+        printf '%s\n' "$OVERRIDE_PATHS_MARKER"
+        printf '%s\n' "${SERVICE_MODULE_PATHS[@]+"${SERVICE_MODULE_PATHS[@]}"}"
+    )
+}
+
+# 数组是否包含指定元素（bash 3.2 无关联数组，线性查找足够）。
+array_contains() {
+    local needle=$1
+    shift
+    local item
+    for item in "$@"; do
+        [ "$item" = "$needle" ] && return 0
+    done
+    return 1
+}
+
+# 人工覆盖：存在 .service-order.override 时优先采用，用于静态分析
+# 无法识别的运行时依赖（HTTP / 网关 / 注册中心调用）。
+# 采用前会校验服务名合法性、重复项和模块路径，避免 start.sh --all 运行期才报错。
+apply_service_order_override() {
+    [ -f "$DEP_FILE_OVERRIDE" ] || return 1
+    local rel_override="${DEP_FILE_OVERRIDE#"$PROJECT_ROOT_DIR"/}"
+    if ! grep -q 'SERVICE_DEPENDENCY_ORDER' "$DEP_FILE_OVERRIDE"; then
+        log_error "人工顺序文件未定义 SERVICE_DEPENDENCY_ORDER: $rel_override"
+        return 1
+    fi
+    if ! bash -n "$DEP_FILE_OVERRIDE" 2>/dev/null; then
+        log_error "人工顺序文件存在语法错误: $rel_override"
+        return 1
+    fi
+
+    local loaded
+    if ! loaded=$(read_override_arrays); then
+        log_error "人工顺序文件无法加载（请确认使用 bash 数组语法）: $rel_override"
+        return 1
+    fi
+
+    local override_services=() override_paths=()
+    local state=order line
+    while IFS= read -r line; do
+        if [ "$line" = "$OVERRIDE_PATHS_MARKER" ]; then
+            state=paths
+            continue
+        fi
+        [ -n "$line" ] || continue
+        if [ "$state" = order ]; then
+            override_services+=("$line")
+        else
+            override_paths+=("$line")
+        fi
+    done <<< "$loaded"
+
+    if [ ${#override_services[@]} -eq 0 ]; then
+        log_error "人工顺序文件的 SERVICE_DEPENDENCY_ORDER 为空: $rel_override"
+        return 1
+    fi
+
+    # 对照实际可部署模块校验服务名；使用未排序版本，避免 POM 存在环时无法校验。
+    local known_rows _order known_path known_service _helm
+    if ! known_rows=$(collect_deployable_module_rows_unsorted); then
+        log_error "无法枚举可部署服务，暂不能校验人工顺序文件: $rel_override"
+        return 1
+    fi
+    local known_services=()
+    while IFS=$'\t' read -r _order known_path known_service _helm; do
+        [ -n "$known_service" ] || continue
+        known_services+=("$known_service")
+    done <<< "$known_rows"
+
+    local svc
+    local checked=()
+    for svc in "${override_services[@]}"; do
+        if array_contains "$svc" "${checked[@]+"${checked[@]}"}"; then
+            log_error "人工顺序文件存在重复服务: $svc ($rel_override)"
+            return 1
+        fi
+        checked+=("$svc")
+        if ! array_contains "$svc" "${known_services[@]+"${known_services[@]}"}"; then
+            log_error "人工顺序文件包含未知服务: ${svc}（不在可部署模块中）: $rel_override"
+            return 1
+        fi
+    done
+
+    local known
+    for known in "${known_services[@]+"${known_services[@]}"}"; do
+        if ! array_contains "$known" "${override_services[@]}"; then
+            log_warn "人工顺序文件未包含服务 ${known}，start.sh --all 将不会启动它: $rel_override"
+        fi
+    done
+
+    if [ ${#override_paths[@]} -eq 0 ]; then
+        log_warn "人工顺序文件未定义 SERVICE_MODULE_PATHS（仅影响可读性，不影响启停）: $rel_override"
+    else
+        if [ ${#override_paths[@]} -ne ${#override_services[@]} ]; then
+            log_warn "人工顺序文件的 SERVICE_MODULE_PATHS 数量(${#override_paths[@]})与服务数量(${#override_services[@]})不一致: $rel_override"
+        fi
+        local p
+        for p in "${override_paths[@]}"; do
+            [ -d "$PROJECT_ROOT_DIR/$p" ] || log_warn "人工顺序文件的模块路径不存在: $p ($rel_override)"
+        done
+    fi
+
+    ensure_dependency_file_ignored
+    local temp_file
+    temp_file=$(mktemp)
+    {
+        echo "# 由 package.sh 依据人工覆盖文件生成，请勿手动编辑此文件"
+        echo "# 来源: $rel_override"
+        cat "$DEP_FILE_OVERRIDE"
+    } > "$temp_file"
+
+    # 内容未变化时不重写，避免每次构建都刷新 mtime。
+    if [ -f "$DEP_FILE" ] && cmp -s "$temp_file" "$DEP_FILE"; then
+        rm -f "$temp_file"
+        log_debug "人工服务启动顺序未变化，跳过写入: ${DEP_FILE#"$PROJECT_ROOT_DIR"/}"
+        return 0
+    fi
+    if ! mv "$temp_file" "$DEP_FILE"; then
+        rm -f "$temp_file"
+        log_error "写入服务依赖顺序文件失败: $DEP_FILE"
+        return 1
+    fi
+    log_info "已采用人工服务启动顺序: $rel_override"
+}
+
 # 独立生成服务依赖顺序文件（不依赖构建日志，通过扫描全部可部署模块）
-# 供 --gen-deps 命令和 create_missing_boot_deploy_packages 复用
+# 供 --gen-deps 命令和构建后的结构校验复用
 generate_dependency_file() {
     local force="${1:-false}"
-    if [ -f "$DEP_FILE" ] && [ "$force" != "true" ]; then
-        log_info "服务依赖顺序文件已存在，跳过生成: $DEP_FILE"
+    # 每次生成流程重新计算结构指纹（同一次运行内复用，避免重复遍历 POM）
+    STRUCTURE_FINGERPRINT_CACHE=""
+
+    # 人工覆盖优先于自动指纹判断：即使 .service-order.conf 已是“当前结构”，
+    # 新增/更新的 override 也必须生效；否则用户只有 --gen-deps(force) 才会采纳。
+    if [ -f "$DEP_FILE_OVERRIDE" ]; then
+        apply_service_order_override || return 1
         return 0
     fi
 
-    # 通用性：单服务时无需依赖顺序文件（与 write_dependency_file 保持一致）
-    local deployable_count
-    deployable_count=$(collect_deployable_module_rows | wc -l | tr -d ' ')
-    if [ "$deployable_count" -le 1 ]; then
-        log_debug "仅 ${deployable_count} 个可部署服务，无需生成服务依赖顺序文件"
+    if [ "$force" != "true" ] && dependency_file_is_current; then
+        log_debug "服务依赖顺序文件与当前项目结构一致，跳过生成: ${DEP_FILE#"$PROJECT_ROOT_DIR"/}"
+        return 0
+    fi
+
+    local rows
+    if ! rows=$(collect_deployable_module_rows); then
+        log_error "无法计算服务依赖顺序（可能存在依赖环或 POM 解析失败），保留现有文件"
+        return 1
+    fi
+
+    local service_count=0
+    local _order _module_path service_name _helm_key
+    while IFS=$'\t' read -r _order _module_path service_name _helm_key; do
+        [ -n "$service_name" ] || continue
+        service_count=$((service_count + 1))
+    done <<< "$rows"
+
+    # 通用性：单服务时无需依赖顺序文件，并清理历史遗留文件。
+    if [ "$service_count" -le 1 ]; then
+        log_debug "仅 ${service_count} 个可部署服务，无需服务依赖顺序文件"
+        remove_dependency_file
         return 0
     fi
 
     log_info "开始扫描项目模块结构生成服务依赖顺序文件..."
-    local full_order=""
-    while IFS=$'\t' read -r _order _module_path service_name _helm_key; do
-        [ -n "$service_name" ] && full_order+="${service_name}"$'\n'
-    done < <(collect_deployable_module_rows)
-    if [ -n "$full_order" ]; then
-        write_dependency_file "$full_order"
-    else
-        log_warn "未能生成服务依赖顺序文件（无可部署模块）"
-        return 1
-    fi
+    write_dependency_file "$rows"
 }
 
 create_missing_boot_deploy_packages() {
@@ -1906,12 +2067,17 @@ create_missing_boot_deploy_packages() {
     local service_name
     local module_path
     local selected_rows
+    local boot_candidates=0
+    DEPLOY_PACKAGE_CREATED=0
+    DEPLOY_PACKAGE_REUSED=0
+    DEPLOY_ASSEMBLY_SKIPPED=0
     selected_rows=$(collect_selected_deployable_module_rows) || return 1
     while IFS=$'\t' read -r _order module_path service_name _helm_key; do
         [ -z "$service_name" ] && continue
         local module_dir="$PROJECT_ROOT_DIR/$module_path"
 
         if has_assembly_plugin "${module_dir}/pom.xml"; then
+            DEPLOY_ASSEMBLY_SKIPPED=$((DEPLOY_ASSEMBLY_SKIPPED + 1))
             continue
         fi
 
@@ -1919,6 +2085,7 @@ create_missing_boot_deploy_packages() {
             continue
         fi
 
+        boot_candidates=$((boot_candidates + 1))
         local jar_file
         jar_file=$(find_boot_jar_for_module "$module_dir" "$service_name") || return 1
         if [ -z "$jar_file" ]; then
@@ -1928,113 +2095,68 @@ create_missing_boot_deploy_packages() {
 
         create_boot_deploy_package "$service_name" "$module_dir" "$jar_file" || return $?
     done <<< "$selected_rows"
-}
-# 提取构建顺序
-extract_build_order_from_log() {
-    # 1. 从构建日志文件中提取模块顺序。
-    # Reactor Summary 每行形如 "[INFO] Runner Web API ..... SUCCESS [  0.109 s]"，
-    # 显示的模块名是 pom 的 <name>（含空格），不是 <artifactId>。
-    local raw_order=$(cat "$BUILD_LOG_FILE" | awk '/Reactor Summary/,/BUILD SUCCESS/' | grep -E '^\[INFO\] ' | sed -E 's/^\[INFO\] //' | awk '{gsub(/[[:space:]]+(SUCCESS|FAILURE|SKIPPED).*/, ""); print}' | grep -v '^$' | grep -Ev '^Reactor|^BUILD' | sed -E 's/[ .]+$//' | grep -v '^---*$')
-    
-    # 2. 获取父模块名称（第一个模块通常是父模块）
-    local parent_module=$(echo "$raw_order" | head -n 1)
-    
-    # 3. 过滤掉父模块
-    local filtered_order=$(echo "$raw_order" | grep -v "^${parent_module}$")
-    local filtered_order_plain=$(echo "$filtered_order" | grep -v '^$')
 
-    # 4. 找出可部署应用模块。
-    # 显式 <mainClass> 优先；历史模块如只声明 Boot 插件，也必须同时存在 *Application 启动类。
-    local pom_files=()
-    while IFS= read -r -d '' pom_file; do
-        local module_dir
-        module_dir=$(dirname "$pom_file")
-        if is_deployable_module "$module_dir"; then
-            pom_files+=("$pom_file")
+    # 没有任何实际产出时给出明确原因，避免“跳过 Maven 后无输出”被误认为卡住或失败。
+    if [ "$DEPLOY_PACKAGE_CREATED" -eq 0 ]; then
+        if [ "$boot_candidates" -eq 0 ] && [ "$DEPLOY_ASSEMBLY_SKIPPED" -gt 0 ]; then
+            log_info "可部署模块均由 Maven assembly 打包，无需额外生成部署包"
+        elif [ "$boot_candidates" -gt 0 ]; then
+            log_info "部署包输入未变化，复用现有产物，无需重新打包"
+        else
+            log_debug "未发现需要生成部署包的可部署模块，跳过"
         fi
-    done < <(find "$PROJECT_ROOT_DIR" -type f -name "pom.xml" ! -path "*/target/*" -print0)
-
-    # 5. 提取部署顺序：按日志中的 <name> 匹配 pom 的 <name>，命中则取该模块的 <artifactId>。
-    local deploy_order=()
-    local module_name
-    while IFS= read -r module_name; do
-        [ -z "$module_name" ] && continue
-        for pom_file in "${pom_files[@]}"; do
-            if [ -n "$pom_file" ] && [ -f "$pom_file" ]; then
-                local pom_name
-                pom_name=$(get_name_from_pom "$pom_file")
-                if [ "$pom_name" = "$module_name" ]; then
-                    local artifact_id
-                    artifact_id=$(get_artifact_id_from_pom "$pom_file")
-                    deploy_order+=("$artifact_id")
-                    break
-                fi
-            fi
-        done
-    done <<< "$filtered_order_plain"
-
-    # 6. 输出结果
-    printf '%s\n' "${deploy_order[@]+"${deploy_order[@]}"}"
+    fi
 }
-
 ensure_dependency_file_ignored() {
     local gitignore_file="$PROJECT_ROOT_DIR/.gitignore"
 
     if [ ! -f "$gitignore_file" ]; then
-        log_warn "未检测到 .gitignore，建议手动忽略 $DEP_FILE_IGNORE_ENTRY"
+        log_warn "未检测到 .gitignore，建议手动忽略 $DEP_FILE_IGNORE_ENTRY 与 $DEP_FILE_OVERRIDE_ENTRY"
         return 0
     fi
 
-    if grep -qxF "$DEP_FILE_IGNORE_ENTRY" "$gitignore_file"; then
-        return 0
-    fi
-
-    {
-        printf '\n'
-        printf '# package.sh 自动生成的服务依赖顺序文件\n'
-        printf '%s\n' "$DEP_FILE_IGNORE_ENTRY"
-    } >> "$gitignore_file"
-    log_info "已将 $DEP_FILE_IGNORE_ENTRY 添加到 .gitignore"
+    local changed=0 entry
+    for entry in "$DEP_FILE_IGNORE_ENTRY" "$DEP_FILE_OVERRIDE_ENTRY"; do
+        if grep -qxF "$entry" "$gitignore_file"; then continue; fi
+        if [ "$changed" -eq 0 ]; then
+            printf '\n# package.sh 服务依赖顺序文件\n' >> "$gitignore_file"
+            changed=1
+        fi
+        printf '%s\n' "$entry" >> "$gitignore_file"
+        log_info "已将 $entry 添加到 .gitignore"
+    done
 }
 
-# 生成并写入依赖顺序配置文件
+# 生成并写入依赖顺序配置文件；入参是已按依赖顺序排列好的模块行。
 write_dependency_file() {
-    local build_order=$1
+    local rows=$1
     ensure_dependency_file_ignored
-
-    # 通用性：单服务时无需依赖顺序文件（部署/启动脚本只需知道服务名，
-    # 而单服务场景下可直接动态发现，文件仅用于多服务时的顺序编排）。
-    local deployable_count
-    deployable_count=$(collect_deployable_module_rows | wc -l | tr -d ' ')
-    if [ "$deployable_count" -le 1 ]; then
-        log_debug "仅 ${deployable_count} 个可部署服务，无需生成服务依赖顺序文件"
-        return 0
-    fi
-
-    local built_services=" "
-    local built_service
-    while IFS= read -r built_service; do
-        [ -n "$built_service" ] && built_services+="$built_service "
-    done <<< "$build_order"
 
     local ordered_services=()
     local module_paths=()
-    local row
+    local _order module_path service_name _helm_key
     # Helm Key 与服务名相同（见 helm_key_for_service），无需单独存储
     while IFS=$'\t' read -r _order module_path service_name _helm_key; do
-        [ -z "$service_name" ] && continue
-        if [[ "$built_services" != *" $service_name "* ]]; then
-            continue
-        fi
+        [ -n "$service_name" ] || continue
         ordered_services+=("$service_name")
         module_paths+=("$module_path")
-    done < <(collect_deployable_module_rows)
+    done <<< "$rows"
+
+    if [ ${#ordered_services[@]} -le 1 ]; then
+        log_debug "仅 ${#ordered_services[@]} 个可部署服务，无需服务依赖顺序文件"
+        remove_dependency_file
+        return 0
+    fi
 
     local services="${ordered_services[*]}"
     local module_path_values="${module_paths[*]}"
+    local fingerprint
+    fingerprint=$(structure_fingerprint) || fingerprint="unknown"
     # 写入文件
     {
         echo "# 由 package.sh 在 $(date) 自动生成,请勿手动编辑此文件"
+        echo "# 如需人工固定顺序，请创建 ${DEP_FILE_OVERRIDE#"$PROJECT_ROOT_DIR"/}（格式见 README）"
+        echo "# structure-fingerprint: $fingerprint"
         echo "readonly SERVICE_DEPENDENCY_ORDER=(\"${services// /\" \"}\")"
         echo "readonly SERVICE_MODULE_PATHS=(\"${module_path_values// /\" \"}\")"
     } > "$DEP_FILE"
@@ -2057,8 +2179,10 @@ main() {
 
     # 执行构建
     if execute_build; then
-        analyze_build_output || return $?
-        if [ "$LOCAL_RUN" = false ]; then create_missing_boot_deploy_packages || return $?; fi
+        analyze_build_output || { local status=$?; log_error "解析构建结果失败（退出码: ${status}）"; return "$status"; }
+        if [ "$LOCAL_RUN" = false ]; then
+            create_missing_boot_deploy_packages || { local status=$?; log_error "生成部署包失败（退出码: ${status}）"; df -h "$PROJECT_ROOT_DIR" "${TMPDIR:-/tmp}" >&2 || true; return "$status"; }
+        fi
         commit_build_snapshot || die '保存成功构建快照失败'
         local script_end_time=$(date +%s)
         local script_duration=$((script_end_time - script_start_time))
@@ -2069,7 +2193,35 @@ main() {
     fi
 }
 
-# 脚本入口
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    main "$@"
-fi
+resolve_package_profile() {
+    python3 -B "$BUILD_METADATA_SCRIPT" profile "$PROJECT_ROOT_DIR/pom.xml" "$@"
+}
+
+# 版本由项目 POM 定义；格式选择只激活项目已声明的打包 profile。
+package_main() {
+    local format=default help=false profile
+    local args=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --package-format=*) format="${1#*=}"; shift ;;
+            --package-format)
+                [ "$#" -ge 2 ] || die '--package-format 需要参数'
+                format="$2"; shift 2 ;;
+            *) [ "$1" != -h ] && [ "$1" != --help ] || help=true; args+=("$1"); shift ;;
+        esac
+    done
+    case "$format" in default|fatjar|zip|tar.gz|all) ;; *) die "无效的打包格式: $format" ;; esac
+    if [ "$help" = true ]; then main ${args[@]+"${args[@]}"}; return; fi
+    if [ "$format" != default ]; then
+        if metadata_available; then
+            profile=$(resolve_package_profile "package-${format//./-}") || return 1
+            export MAVEN_EXTRA_PROFILES="${MAVEN_EXTRA_PROFILES:+$MAVEN_EXTRA_PROFILES,}$profile"
+        else
+            warn_metadata_fallback
+            log_warn "缺少构建元数据配套，无法解析 package-${format//./-} profile，已回退到默认打包格式"
+        fi
+    fi
+    main ${args[@]+"${args[@]}"}
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then package_main "$@"; fi

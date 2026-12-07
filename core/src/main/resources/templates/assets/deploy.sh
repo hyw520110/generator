@@ -37,6 +37,7 @@ BUILD_FILE="$CURRENT_DIR/package.sh"
 DEPENDENCY_FILE="${CURRENT_DIR}/.service-order.conf"
 # SSH 参数始终以数组传递；主机指纹按 OpenSSH 配置校验。
 SSH_ARGS=(ssh -o ConnectTimeout=10 -o ServerAliveInterval=30)
+if [ -n "${DEPLOY_SSH_PORT:-}" ]; then SSH_ARGS+=(-p "$DEPLOY_SSH_PORT"); fi
 if [ -n "${DEPLOY_SSH_KEY:-}" ]; then SSH_ARGS+=(-i "$DEPLOY_SSH_KEY" -o IdentitiesOnly=yes); fi
 if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then SSH_ARGS+=(-o "UserKnownHostsFile=$DEPLOY_KNOWN_HOSTS"); fi
 if [ -n "${DEPLOY_SSH_PASSWORD:-}" ]; then
@@ -236,6 +237,10 @@ resolve_host_addresses() {
 
 is_local_remote() {
     local remote="$1"
+    # 回环地址上的独立 SSH 端口（如容器映射）仍是远程目标。
+    if [ -n "${DEPLOY_SSH_PORT:-}" ] && [ "$DEPLOY_SSH_PORT" != 22 ]; then
+        return 1
+    fi
     local host="${remote#*@}"
     local alias address
     while IFS= read -r alias; do
@@ -263,20 +268,34 @@ normalize_remotes() {
         remote="${remote//[[:space:]]/}"
         remote="${remote//&amp;#64;/@}"
         remote="${remote//&#64;/@}"
+        remote="${remote//#/@}"
+        # 兼容 Jenkins 节点名 user_host 格式（_ 替代 @）
+        local was_node_name=false
+        if [[ "$remote" != *@* ]] && [[ "$remote" == *"_"* ]]; then
+            local user="${remote%%_*}"
+            local host="${remote#*_}"
+            if [[ "$user" =~ ^[A-Za-z0-9_.-]+$ ]] && [[ "$host" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                remote="${user}@${host}"
+                was_node_name=true
+            fi
+        fi
         remote="${remote%:selected}"
         [[ "$remote" == *":disabled" ]] && continue
         [ -z "$remote" ] && continue
-        if is_local_remote "$remote"; then
-            log_info "远程目标 $remote 指向当前执行机，按本机部署处理。"
-            LOCAL_DEPLOY_REQUESTED=true
-            continue
+        # Jenkins 节点名格式（user_host）的目标始终走远程 SSH，不做本机检查
+        if [ "$was_node_name" = false ]; then
+            if is_local_remote "$remote"; then
+                log_info "远程目标 $remote 指向当前执行机，按本机部署处理。"
+                LOCAL_DEPLOY_REQUESTED=true
+                continue
+            fi
         fi
         case "$remote" in
             app-*)
                 if [ -n "${DEPLOY_APP_REMOTE_USER:-}" ]; then remote="$DEPLOY_APP_REMOTE_USER@${remote#app-}"; fi
                 ;;
         esac
-        if is_local_remote "$remote"; then
+        if [ "$was_node_name" = false ] && is_local_remote "$remote"; then
             log_info "远程目标 $remote 指向当前执行机，按本机部署处理。"
             LOCAL_DEPLOY_REQUESTED=true
             continue
@@ -1198,6 +1217,12 @@ main() {
         select_deployment_services "$preview_rows" || return 1
         printf '项目: %s\nProfile: %s\n制品目录: %s\n部署目录: %s\n服务: %s\n目标: %s\n手动回滚: %s\n' "$CURRENT_DIR" "$MAVEN_PROFILE" "$GZ_FILE_DIR" "$DEPLOY_BASE_DIR" "${ORDERED_SERVICE_LIST:-自动发现}" "${REMOTES_STR:-本机}" "$ROLLBACK_ONLY"
         return 0
+    fi
+    if [ "$IS_REMOTE_EXECUTION" = true ] || [ "$LOCAL_DEPLOY_REQUESTED" = true ] || [ -z "$REMOTES_STR" ]; then
+        check_command ps
+        if ! ps -axo command= >/dev/null 2>&1 || ! ps -p "$$" -o command= -o stat= >/dev/null 2>&1; then
+            die 'ps 不支持所需的进程查询参数；Linux 极简镜像请先安装 procps（Alpine: procps-ng）'
+        fi
     fi
     if [ "$ROLLBACK_ONLY" = true ]; then
         check_command rsync awk

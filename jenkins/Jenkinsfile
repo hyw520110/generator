@@ -8,8 +8,8 @@ final String FEISHU_NOTIFY_POLICY_DISABLED = 'disabled'
 def helpers = null
 def publishJacocoChineseSummary = null
 def sendFeishuNotification = null
-// 本地源码入口可选；使用 SCM 时保持为空。部署候选由任务维护者提供。
-def pipelineDefaults = [sourceDirectory: '', branches: ['WORKTREE'], moduleChoices: [], deployTargets: ['localhost'], buildArgs: '', javaHome: '']
+// 本地源码入口可选；使用 SCM 时保持为空。部署候选取带 deploy-app 标签的在线节点。
+def pipelineDefaults = [sourceDirectory: '', branches: ['WORKTREE'], moduleChoices: [], buildArgs: '', javaHome: '']
 
 // 项目内完整流水线；参数选项由本任务源码刷新，不扫描其他任务工作区。
 // 必需及可选插件、凭据与分发方式见同目录 README.md。
@@ -55,13 +55,14 @@ def extractJacocoCoverageMetrics(def build) {
 def configureBuildParameters(Map defaults, List moduleChoices = []) {
     def literal = { values -> '[' + values.collect { "'" + it.toString().replace('\\', '\\\\').replace("'", "\\'") + "'" }.join(',') + ']' }
     def moduleScript = 'return ' + literal(moduleChoices)
-    def targetScript = 'if (deploy_action != "deploy") return []; return ' + literal(defaults.deployTargets ?: ['localhost'])
+    def targetScript = 'if (deploy_action != "deploy") return [];\nreturn jenkins.model.Jenkins.get().nodes.findAll { node -> node.toComputer()?.online && node.assignedLabels.any { label -> label.name == "deploy-app" } }.collect { it.nodeName }.sort()'
     return [
-    (defaults.sourceDirectory ? choice(name: 'branch', choices: defaults.branches, description: 'WORKTREE 使用当前修改；其他选项构建指定分支提交') : gitParameter(name: 'branch', type: 'PT_BRANCH', defaultValue: 'main', branchFilter: 'origin/(.*)', sortMode: 'ASCENDING_SMART', selectedValue: 'DEFAULT', quickFilterEnabled: true, description: '从任务 SCM 选择构建分支')),
+    (defaults.sourceDirectory ? choice(name: 'branch', choices: defaults.branches, description: 'WORKTREE 使用当前修改；其他选项构建指定分支提交') : gitParameter(name: 'branch', type: 'PT_BRANCH', defaultValue: scm.branches[0].name.replaceFirst(/^\*\//, '').replaceFirst(/^origin\//, ''), branchFilter: 'origin/(.*)', sortMode: 'ASCENDING_SMART', selectedValue: 'DEFAULT', quickFilterEnabled: true, description: '从任务 SCM 选择构建分支')),
     choice(name: 'profile', choices: ['dev', 'test', 'staging', 'prod'], description: '构建 Profile / 部署环境'),
+    choice(name: 'builder', choices: ['mvnd', 'mvn'], description: '构建工具：默认 mvnd；mvn 使用普通 Maven'),
     [$class: 'ChoiceParameter', name: 'modules', choiceType: 'PT_CHECKBOX', filterable: true, filterLength: 1, description: '不勾选时由 package.sh 自动检测变更；勾选时构建指定模块及依赖。清单在检出后刷新', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: true, script: moduleScript]]],
-    choice(name: 'deploy_action', choices: ['build_only', 'deploy', 'docker_push', 'k8s_deploy', 'rollback'], description: '默认仅构建；主机发布要求项目 deploy.sh 支持通用 Java 发布接口'),
-    [$class: 'CascadeChoiceParameter', name: 'deploy_remotes', choiceType: 'PT_CHECKBOX', referencedParameters: 'deploy_action', description: '勾选部署目标；候选来自任务配置的 deployTargets，只有 deploy 动作生效', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: true, script: targetScript]]],
+    choice(name: 'deploy_action', choices: ['deploy', 'build_only', 'docker_push', 'k8s_deploy', 'rollback'], description: '默认主机部署，必须勾选目标服务器；仅验证构建时选择 build_only'),
+    [$class: 'CascadeChoiceParameter', name: 'deploy_remotes', choiceType: 'PT_CHECKBOX', referencedParameters: 'deploy_action', description: '勾选带 deploy-app 标签的在线节点；仅 deploy 动作生效，不默认勾选', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: false, script: targetScript]]],
     booleanParam(name: 'rollback_on_failure', defaultValue: true, description: '主机发布失败回滚；Helm 失败自动恢复已完成的 release'),
     booleanParam(name: 'fast_mode', defaultValue: true, description: '跳过测试与可选质量检查；staging/prod 禁止'),
     booleanParam(name: 'run_sonar', defaultValue: false, description: '执行 SonarQube 及质量门禁'),
@@ -71,10 +72,10 @@ def configureBuildParameters(Map defaults, List moduleChoices = []) {
     ]
 }
 
-def visibleParameterNames = ["branch","profile","modules","deploy_action","deploy_remotes","rollback_on_failure","fast_mode","run_sonar","run_sql_review","auto_build_enabled","feishu_notify_policy"]
+def visibleParameterNames = ["branch","profile","builder","modules","deploy_action","deploy_remotes","rollback_on_failure","fast_mode","run_sonar","run_sql_review","auto_build_enabled","feishu_notify_policy"]
 def buildOptions = [
     source_directory: pipelineDefaults.sourceDirectory ?: '', git_url: '', git_credentials_id: '',
-    jenkins_dir: 'jenkins', builder: 'auto', build_extra_args: pipelineDefaults.buildArgs ?: '',
+    jenkins_dir: 'jenkins', builder: 'mvnd', build_extra_args: pipelineDefaults.buildArgs ?: '',
     java_home: pipelineDefaults.javaHome ?: '', jdk_tool: '', maven_tool: '',
     ssh_credentials_id: '', prod_allowed_remotes: '', deploy_base_dir: '', deploy_jvm_opts: '',
     deploy_startup_timeout: '60', force_host_deploy: false, rolling_host_deploy: true,
@@ -85,11 +86,12 @@ def buildOptions = [
     clean_workspace: false, webhook_credentials_id: 'generic-webhook-token', webhook_ref_regex: '^refs/heads/.*$',
     feishu_webhook_credentials_id: '', feishu_secret_credentials_id: '',
     branch: pipelineDefaults.sourceDirectory ? 'WORKTREE' : '', profile: 'dev', modules: '',
-    deploy_action: 'build_only', deploy_remotes: '', rollback_on_failure: true, fast_mode: false,
+    deploy_action: 'deploy', deploy_remotes: '', rollback_on_failure: true, fast_mode: false,
     run_sonar: false, run_sql_review: false, auto_build_enabled: false, feishu_notify_policy: 'failure_only'
 ] + (pipelineDefaults.settings ?: [:])
 // 只允许操作选项覆盖任务配置，忽略迁移前遗留的技术参数。
 buildOptions += params.findAll { key, value -> visibleParameterNames.contains(key) }
+if (!(buildOptions.builder in ['mvnd', 'mvn'])) error '构建工具必须为 mvnd 或 mvn'
 
 def webhookTriggers = buildOptions.auto_build_enabled ? [[$class: 'GenericTrigger', genericVariables: [[key: 'ref', value: '$.ref']], tokenCredentialId: buildOptions.webhook_credentials_id ?: 'generic-webhook-token', printContributedVariables: false, printPostContent: false, regexpFilterText: '$ref', regexpFilterExpression: buildOptions.webhook_ref_regex ?: '^refs/heads/.*$']] : []
 properties([parameters(configureBuildParameters(pipelineDefaults, pipelineDefaults.moduleChoices)), pipelineTriggers(webhookTriggers)])
@@ -287,8 +289,9 @@ PY
                     if (buildOptions.deploy_action == 'deploy') {
                         def requestedTargets = buildOptions.deploy_remotes?.tokenize(',')?.collect { it.trim() }?.findAll { it } ?: []
                         if (!requestedTargets) error '主机部署必须勾选目标服务器'
-                        def knownTargets = pipelineDefaults.deployTargets ?: ['localhost']
-                        if (requestedTargets.any { !knownTargets.contains(it) }) error '部署目标不在本任务候选清单中，请刷新参数页'
+                        if (requestedTargets.any { !(it ==~ /[A-Za-z0-9_.@#-]+/) }) error '部署目标标识无效'
+                        def knownTargets = nodesByLabel(label: 'deploy-app', offline: false)
+                        if (requestedTargets.any { !knownTargets.contains(it) }) error '部署目标已离线或不再带有 deploy-app 标签，请刷新参数页'
                     }
                     if (buildOptions.deploy_action in ['k8s_deploy', 'rollback']) {
                         if (!(buildOptions.profile ==~ /[a-z0-9]([-a-z0-9]*[a-z0-9])?/) || buildOptions.profile.size() > 63) error 'K8s namespace 无效'
@@ -351,17 +354,18 @@ PY
                 stage('编译打包 (JAR产物)') {
                     steps {
                         script {
-                            def packageArgs = "-P ${helpers.shellQuote(buildOptions.profile ?: 'dev')} "
+                            echo "构建工具: ${buildOptions.builder}"
+                            def packageArgs = "--builder=${helpers.shellQuote(buildOptions.builder)} -P ${helpers.shellQuote(buildOptions.profile ?: 'dev')} "
                             (buildOptions.build_extra_args ?: '').readLines().findAll { it.trim() }.each { packageArgs += helpers.shellQuote(it.trim()) + ' ' }
                             if (env.TARGET_MODULES) {
                                 packageArgs += "-m ${helpers.shellQuote(env.TARGET_MODULES)} "
                             }
                             if (buildOptions.fast_mode) {
                                 echo "执行快速构建模式 (忽略测试)"
-                                sh "bash ./package.sh ${packageArgs}"
+                                sh "bash ./package.sh --verbose ${packageArgs}"
                             } else {
                                 echo "执行严格构建模式 (包含单元测试)"
-                                sh "bash ./package.sh --with-tests ${packageArgs}"
+                                sh "bash ./package.sh --verbose --with-tests ${packageArgs}"
                             }
                         }
                     }

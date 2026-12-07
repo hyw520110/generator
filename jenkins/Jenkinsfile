@@ -96,6 +96,121 @@ if (!(buildOptions.builder in ['mvnd', 'mvn'])) error '构建工具必须为 mvn
 def webhookTriggers = buildOptions.auto_build_enabled ? [[$class: 'GenericTrigger', genericVariables: [[key: 'ref', value: '$.ref']], tokenCredentialId: buildOptions.webhook_credentials_id ?: 'generic-webhook-token', printContributedVariables: false, printPostContent: false, regexpFilterText: '$ref', regexpFilterExpression: buildOptions.webhook_ref_regex ?: '^refs/heads/.*$']] : []
 properties([parameters(configureBuildParameters(pipelineDefaults, pipelineDefaults.moduleChoices)), pipelineTriggers(webhookTriggers)])
 
+// 独立 CPS 方法避免声明式流水线生成的方法超过 JVM 大小限制。
+def validateAndResolveServices(Map buildOptions, Map pipelineDefaults, def helpers, List webhookTriggers) {
+    if ((buildOptions.profile == 'staging' || buildOptions.profile == 'prod') && buildOptions.fast_mode) {
+        error "staging/prod 环境禁止启用 fast_mode，请开启完整测试、质量扫描与安全检查。"
+    }
+    if ((buildOptions.deploy_action == 'k8s_deploy' || buildOptions.deploy_action == 'rollback') && !buildOptions.K8S_CLUSTER?.tokenize(',')?.find { !it.contains(':disabled') }) {
+        error "k8s_deploy/rollback 必须选择至少一个可用 K8s 集群。"
+    }
+    if (buildOptions.deploy_action == 'deploy') {
+        def requestedTargets = buildOptions.deploy_remotes?.tokenize(',')?.collect { it.trim() }?.findAll { it } ?: []
+        if (!requestedTargets) error '主机部署必须勾选目标服务器'
+        if (requestedTargets.any { !(it ==~ /[A-Za-z0-9_.@#-]+/) }) error '部署目标标识无效'
+        def knownTargets = nodesByLabel(label: 'deploy-app', offline: false)
+        if (requestedTargets.any { !knownTargets.contains(it) }) error '部署目标已离线或不再带有 deploy-app 标签，请刷新参数页'
+    }
+    if (buildOptions.deploy_action in ['k8s_deploy', 'rollback']) {
+        if (!(buildOptions.profile ==~ /[a-z0-9]([-a-z0-9]*[a-z0-9])?/) || buildOptions.profile.size() > 63) error 'K8s namespace 无效'
+        def clusters = buildOptions.K8S_CLUSTER.tokenize(',').findAll { !it.contains(':disabled') }.collect { it.replaceAll(/:selected$/, '').trim() }
+        if (clusters.any { !(it ==~ /[A-Za-z0-9_.-]+/) }) error '集群标识无效'
+    }
+    if (buildOptions.profile == 'prod' && buildOptions.deploy_action == 'deploy') {
+        if (!buildOptions.deploy_remotes?.trim()) {
+            error "生产主机部署必须显式填写 deploy_remotes，禁止默认部署到 Jenkins 执行机本机。"
+        }
+        def allowedRemotes = buildOptions.prod_allowed_remotes?.tokenize(',')?.collect { it.trim() }?.findAll { it } ?: []
+        def requestedRemotes = buildOptions.deploy_remotes.tokenize(',').collect { it.trim() }.findAll { it }
+        if (allowedRemotes.isEmpty()) {
+            error "生产主机部署必须配置 prod_allowed_remotes 白名单。"
+        }
+        def illegalRemotes = requestedRemotes.findAll { !allowedRemotes.contains(it) }
+        if (!illegalRemotes.isEmpty()) {
+            error "生产主机部署目标不在白名单内: ${illegalRemotes.join(',')}"
+        }
+    }
+
+    if (!(buildOptions.profile ==~ /[A-Za-z0-9_][A-Za-z0-9_.-]*/)) error 'Profile 无效'
+    if (buildOptions.deploy_action in ['docker_push', 'k8s_deploy']) {
+        if (!(env.DOCKER_REGISTRY ==~ /[A-Za-z0-9][A-Za-z0-9_.:\/-]*/) || env.DOCKER_REGISTRY.contains('://')) error '必须配置有效的镜像仓库'
+    }
+    if (buildOptions.run_sonar && !(buildOptions.project_key ==~ /[A-Za-z0-9_.:-]+/)) error '启用 SonarQube 时必须配置项目标识'
+    def discovery = sh(returnStatus: true, script: 'bash ./package.sh --list-modules --format=tsv > .jenkins-deployable-services.tsv 2> .jenkins-discovery.log')
+    def deployableRows = []
+    if (discovery == 0) {
+        try { deployableRows = helpers.parseDeployableRows(readFile('.jenkins-deployable-services.tsv')) }
+        catch (Exception ignored) { if (buildOptions.deploy_action != 'build_only') throw ignored }
+    }
+    if (!deployableRows && buildOptions.deploy_action != 'build_only') error '发布要求项目构建入口支持可部署模块 TSV 接口；请先适配项目入口'
+    def selectedRows = deployableRows ? helpers.selectDeployableRows(deployableRows, buildOptions.modules?.toString()) : []
+    def catalog = deployableRows.collect { "${it.serviceName}|${it.modulePath}".toString() }
+    if (!catalog) {
+        def moduleOutput = sh(returnStdout: true, script: 'python3 - <<\'PY\'\nfrom pathlib import Path\nimport xml.etree.ElementTree as ET\nns={"m":"http://maven.apache.org/POM/4.0.0"}\ndef visit(path):\n    root=ET.parse(path / "pom.xml").getroot()\n    for item in root.findall("m:modules/m:module", ns):\n        child=(path / item.text.strip()).resolve()\n        if Path.cwd() not in child.parents:\n            raise SystemExit("模块目录越界")\n        pom=ET.parse(child / "pom.xml").getroot()\n        name=pom.findtext("m:artifactId", namespaces=ns)\n        print(name+"|"+str(child.relative_to(Path.cwd())))\n        visit(child)\nvisit(Path.cwd())\nPY').trim()
+        catalog = moduleOutput ? moduleOutput.readLines() : []
+    }
+    properties([parameters(configureBuildParameters(pipelineDefaults, catalog)), pipelineTriggers(webhookTriggers)])
+    if (!deployableRows) echo '项目未提供可部署 TSV 清单；只构建模式使用显式模块参数，禁止据此自动发布'
+    writeFile file: '.jenkins-deployable-services.tsv', text: helpers.rowsToTsv(deployableRows) + '\n'
+    writeFile file: '.jenkins-selected-services.tsv', text: helpers.rowsToTsv(selectedRows) + '\n'
+    def requestedModules = buildOptions.modules?.toString()?.split(',')?.collect { it.trim() }?.findAll { it && it != 'ALL' } ?: []
+    env.TARGET_MODULES = requestedModules ? (selectedRows ? selectedRows.collect { it.modulePath }.join(',') : requestedModules.collect { it.contains('|') ? it.split(/\|/, 2)[1] : it }.join(',')) : ''
+    env.TARGET_SERVICES = selectedRows.collect { it.serviceName }.join(',')
+    writeFile file: '.jenkins-helm-completed.tsv', text: ''
+
+    echo "目标服务: ${env.TARGET_SERVICES}"
+    echo "目标模块: ${env.TARGET_MODULES}"
+    helpers.updateBuildDescription(env.TARGET_SERVICES)
+}
+
+def deployHelmServices(Map buildOptions, def helpers) {
+    echo "正在向目标 K8s 集群进行灰度与全量部署..."
+    // 解析目标命名空间
+    def k8sNamespace = buildOptions.profile
+
+    def deployableRows = helpers.parseDeployableRows(readFile('.jenkins-deployable-services.tsv'))
+    def selectedRows = helpers.parseDeployableRows(readFile('.jenkins-selected-services.tsv'))
+    def helmValuesArgs = "-f ${helpers.shellQuote(env.HELM_CHART_DIR + '/values.yaml')}"
+    def profileValuesFile = "${env.HELM_CHART_DIR}/values-${buildOptions.profile}.yaml"
+    if (fileExists(profileValuesFile)) {
+        helmValuesArgs = "${helmValuesArgs} -f ${helpers.shellQuote(profileValuesFile)}"
+    } else {
+        echo "未发现环境 Helm values 文件: ${profileValuesFile}，仅使用默认 values.yaml"
+    }
+
+    for (cluster in buildOptions.K8S_CLUSTER.tokenize(',').findAll { !it.contains(':disabled') }) {
+        def clusterName = cluster.replaceAll(/:selected$/, '').trim()
+        echo "================================"
+        echo "操作集群: ${clusterName} | 命名空间: ${k8sNamespace}"
+        echo "================================"
+
+        // 如使用 Kubeconfig 认证 (配合 Jenkins 凭证插件)
+        withCredentials([file(credentialsId: "kubeconfig-${clusterName}", variable: 'KUBECONFIG')]) {
+            for (row in selectedRows) {
+                def disableArgs = helpers.disabledHelmServiceArgs(deployableRows)
+
+                echo ">> 开始通过 Helm 部署/升级微服务: ${row.serviceName}"
+                sh """#!/usr/bin/env bash
+set -euo pipefail
+                    helm upgrade --install ${helpers.shellQuote(helpers.releaseName(row))} ${helpers.shellQuote(env.HELM_CHART_DIR)} \\
+                        ${helmValuesArgs} \\
+                        --namespace ${helpers.shellQuote(k8sNamespace)} \\
+                        --create-namespace \\
+                        --set-string ${helpers.shellQuote("global.env=" + buildOptions.profile)} \\
+                        --set-string ${helpers.shellQuote("global.imageRegistry=" + env.DOCKER_REGISTRY)} \\
+                        --set-string ${helpers.shellQuote("global.releaseBatch=" + env.IMAGE_TAG)} \\
+                        ${disableArgs} \\
+                        --set services.${row.helmKey}.enabled=true \\
+                        --set-string ${helpers.shellQuote("services." + row.helmKey + ".image=" + row.serviceName)} \\
+                        --set-string ${helpers.shellQuote("services." + row.helmKey + ".tag=" + env.IMAGE_TAG)} \\
+                        --wait --timeout 5m ${buildOptions.rollback_on_failure ? '--atomic' : ''}
+                """
+                writeFile file: '.jenkins-helm-completed.tsv', text: readFile('.jenkins-helm-completed.tsv') + "${clusterName}\t${row.serviceName}\n"
+            }
+        }
+    }
+}
+
 pipeline {
     agent any
     options {
@@ -280,69 +395,7 @@ PY
         stage('参数校验与目标服务解析') {
             steps {
                 script {
-                    if ((buildOptions.profile == 'staging' || buildOptions.profile == 'prod') && buildOptions.fast_mode) {
-                        error "staging/prod 环境禁止启用 fast_mode，请开启完整测试、质量扫描与安全检查。"
-                    }
-                    if ((buildOptions.deploy_action == 'k8s_deploy' || buildOptions.deploy_action == 'rollback') && !buildOptions.K8S_CLUSTER?.tokenize(',')?.find { !it.contains(':disabled') }) {
-                        error "k8s_deploy/rollback 必须选择至少一个可用 K8s 集群。"
-                    }
-                    if (buildOptions.deploy_action == 'deploy') {
-                        def requestedTargets = buildOptions.deploy_remotes?.tokenize(',')?.collect { it.trim() }?.findAll { it } ?: []
-                        if (!requestedTargets) error '主机部署必须勾选目标服务器'
-                        if (requestedTargets.any { !(it ==~ /[A-Za-z0-9_.@#-]+/) }) error '部署目标标识无效'
-                        def knownTargets = nodesByLabel(label: 'deploy-app', offline: false)
-                        if (requestedTargets.any { !knownTargets.contains(it) }) error '部署目标已离线或不再带有 deploy-app 标签，请刷新参数页'
-                    }
-                    if (buildOptions.deploy_action in ['k8s_deploy', 'rollback']) {
-                        if (!(buildOptions.profile ==~ /[a-z0-9]([-a-z0-9]*[a-z0-9])?/) || buildOptions.profile.size() > 63) error 'K8s namespace 无效'
-                        def clusters = buildOptions.K8S_CLUSTER.tokenize(',').findAll { !it.contains(':disabled') }.collect { it.replaceAll(/:selected$/, '').trim() }
-                        if (clusters.any { !(it ==~ /[A-Za-z0-9_.-]+/) }) error '集群标识无效'
-                    }
-                    if (buildOptions.profile == 'prod' && buildOptions.deploy_action == 'deploy') {
-                        if (!buildOptions.deploy_remotes?.trim()) {
-                            error "生产主机部署必须显式填写 deploy_remotes，禁止默认部署到 Jenkins 执行机本机。"
-                        }
-                        def allowedRemotes = buildOptions.prod_allowed_remotes?.tokenize(',')?.collect { it.trim() }?.findAll { it } ?: []
-                        def requestedRemotes = buildOptions.deploy_remotes.tokenize(',').collect { it.trim() }.findAll { it }
-                        if (allowedRemotes.isEmpty()) {
-                            error "生产主机部署必须配置 prod_allowed_remotes 白名单。"
-                        }
-                        def illegalRemotes = requestedRemotes.findAll { !allowedRemotes.contains(it) }
-                        if (!illegalRemotes.isEmpty()) {
-                            error "生产主机部署目标不在白名单内: ${illegalRemotes.join(',')}"
-                        }
-                    }
-
-                    if (!(buildOptions.profile ==~ /[A-Za-z0-9_][A-Za-z0-9_.-]*/)) error 'Profile 无效'
-                    if (buildOptions.deploy_action in ['docker_push', 'k8s_deploy']) {
-                        if (!(env.DOCKER_REGISTRY ==~ /[A-Za-z0-9][A-Za-z0-9_.:\/-]*/) || env.DOCKER_REGISTRY.contains('://')) error '必须配置有效的镜像仓库'
-                    }
-                    if (buildOptions.run_sonar && !(buildOptions.project_key ==~ /[A-Za-z0-9_.:-]+/)) error '启用 SonarQube 时必须配置项目标识'
-                    def discovery = sh(returnStatus: true, script: 'bash ./package.sh --list-modules --format=tsv > .jenkins-deployable-services.tsv 2> .jenkins-discovery.log')
-                    def deployableRows = []
-                    if (discovery == 0) {
-                        try { deployableRows = helpers.parseDeployableRows(readFile('.jenkins-deployable-services.tsv')) }
-                        catch (Exception ignored) { if (buildOptions.deploy_action != 'build_only') throw ignored }
-                    }
-                    if (!deployableRows && buildOptions.deploy_action != 'build_only') error '发布要求项目构建入口支持可部署模块 TSV 接口；请先适配项目入口'
-                    def selectedRows = deployableRows ? helpers.selectDeployableRows(deployableRows, buildOptions.modules?.toString()) : []
-                    def catalog = deployableRows.collect { "${it.serviceName}|${it.modulePath}".toString() }
-                    if (!catalog) {
-                        def moduleOutput = sh(returnStdout: true, script: 'python3 - <<\'PY\'\nfrom pathlib import Path\nimport xml.etree.ElementTree as ET\nns={"m":"http://maven.apache.org/POM/4.0.0"}\ndef visit(path):\n    root=ET.parse(path / "pom.xml").getroot()\n    for item in root.findall("m:modules/m:module", ns):\n        child=(path / item.text.strip()).resolve()\n        if Path.cwd() not in child.parents:\n            raise SystemExit("模块目录越界")\n        pom=ET.parse(child / "pom.xml").getroot()\n        name=pom.findtext("m:artifactId", namespaces=ns)\n        print(name+"|"+str(child.relative_to(Path.cwd())))\n        visit(child)\nvisit(Path.cwd())\nPY').trim()
-                        catalog = moduleOutput ? moduleOutput.readLines() : []
-                    }
-                    properties([parameters(configureBuildParameters(pipelineDefaults, catalog)), pipelineTriggers(webhookTriggers)])
-                    if (!deployableRows) echo '项目未提供可部署 TSV 清单；只构建模式使用显式模块参数，禁止据此自动发布'
-                    writeFile file: '.jenkins-deployable-services.tsv', text: helpers.rowsToTsv(deployableRows) + '\n'
-                    writeFile file: '.jenkins-selected-services.tsv', text: helpers.rowsToTsv(selectedRows) + '\n'
-                    def requestedModules = buildOptions.modules?.toString()?.split(',')?.collect { it.trim() }?.findAll { it && it != 'ALL' } ?: []
-                    env.TARGET_MODULES = requestedModules ? (selectedRows ? selectedRows.collect { it.modulePath }.join(',') : requestedModules.collect { it.contains('|') ? it.split(/\|/, 2)[1] : it }.join(',')) : ''
-                    env.TARGET_SERVICES = selectedRows.collect { it.serviceName }.join(',')
-                    writeFile file: '.jenkins-helm-completed.tsv', text: ''
-
-                    echo "目标服务: ${env.TARGET_SERVICES}"
-                    echo "目标模块: ${env.TARGET_MODULES}"
-                    helpers.updateBuildDescription(env.TARGET_SERVICES)
+                    validateAndResolveServices(buildOptions, pipelineDefaults, helpers, webhookTriggers)
                 }
             }
         }
@@ -583,51 +636,7 @@ set -euo pipefail
             }
             steps {
                 script {
-                    echo "正在向目标 K8s 集群进行灰度与全量部署..."
-                    // 解析目标命名空间
-                    def k8sNamespace = buildOptions.profile
-
-                    def deployableRows = helpers.parseDeployableRows(readFile('.jenkins-deployable-services.tsv'))
-                    def selectedRows = helpers.parseDeployableRows(readFile('.jenkins-selected-services.tsv'))
-                    def helmValuesArgs = "-f ${helpers.shellQuote(env.HELM_CHART_DIR + '/values.yaml')}"
-                    def profileValuesFile = "${env.HELM_CHART_DIR}/values-${buildOptions.profile}.yaml"
-                    if (fileExists(profileValuesFile)) {
-                        helmValuesArgs = "${helmValuesArgs} -f ${helpers.shellQuote(profileValuesFile)}"
-                    } else {
-                        echo "未发现环境 Helm values 文件: ${profileValuesFile}，仅使用默认 values.yaml"
-                    }
-
-                    for (cluster in buildOptions.K8S_CLUSTER.tokenize(',').findAll { !it.contains(':disabled') }) {
-                        def clusterName = cluster.replaceAll(/:selected$/, '').trim()
-                        echo "================================"
-                        echo "操作集群: ${clusterName} | 命名空间: ${k8sNamespace}"
-                        echo "================================"
-
-                        // 如使用 Kubeconfig 认证 (配合 Jenkins 凭证插件)
-                        withCredentials([file(credentialsId: "kubeconfig-${clusterName}", variable: 'KUBECONFIG')]) {
-                            for (row in selectedRows) {
-                                def disableArgs = helpers.disabledHelmServiceArgs(deployableRows)
-
-                                echo ">> 开始通过 Helm 部署/升级微服务: ${row.serviceName}"
-                                sh """#!/usr/bin/env bash
-set -euo pipefail
-                                    helm upgrade --install ${helpers.shellQuote(helpers.releaseName(row))} ${helpers.shellQuote(env.HELM_CHART_DIR)} \\
-                                        ${helmValuesArgs} \\
-                                        --namespace ${helpers.shellQuote(k8sNamespace)} \\
-                                        --create-namespace \\
-                                        --set-string ${helpers.shellQuote("global.env=" + buildOptions.profile)} \\
-                                        --set-string ${helpers.shellQuote("global.imageRegistry=" + env.DOCKER_REGISTRY)} \\
-                                        --set-string ${helpers.shellQuote("global.releaseBatch=" + env.IMAGE_TAG)} \\
-                                        ${disableArgs} \\
-                                        --set services.${row.helmKey}.enabled=true \\
-                                        --set-string ${helpers.shellQuote("services." + row.helmKey + ".image=" + row.serviceName)} \\
-                                        --set-string ${helpers.shellQuote("services." + row.helmKey + ".tag=" + env.IMAGE_TAG)} \\
-                                        --wait --timeout 5m ${buildOptions.rollback_on_failure ? '--atomic' : ''}
-                                """
-                                writeFile file: '.jenkins-helm-completed.tsv', text: readFile('.jenkins-helm-completed.tsv') + "${clusterName}\t${row.serviceName}\n"
-                            }
-                        }
-                    }
+                    deployHelmServices(buildOptions, helpers)
                 }
             }
         }

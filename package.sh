@@ -103,7 +103,7 @@ readonly NC='\033[0m' # No Color
 
 # 日志函数
 log_info() {
-    echo -e "$(date '+%Y-%m-%d %H:%M:%S') ${GREEN}[INFO]${NC} $*"
+    echo -e "$(date '+%Y-%m-%d %H:%M:%S') ${GREEN}[INFO]${NC} $*" >&2
 }
 
 log_error() {
@@ -111,12 +111,12 @@ log_error() {
 }
 
 log_warn() {
-    echo -e "$(date '+%Y-%m-%d %H:%M:%S') ${YELLOW}[WARN]${NC} $*"
+    echo -e "$(date '+%Y-%m-%d %H:%M:%S') ${YELLOW}[WARN]${NC} $*" >&2
 }
 
 log_debug() {
     if [[ "$VERBOSE_MODE" == true ]]; then
-        echo -e "$(date '+%Y-%m-%d %H:%M:%S') ${BLUE}[DEBUG]${NC} $*"
+        echo -e "$(date '+%Y-%m-%d %H:%M:%S') ${BLUE}[DEBUG]${NC} $*" >&2
     fi
 }
 

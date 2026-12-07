@@ -179,6 +179,8 @@ global:
 
 ### 2、Web 版生成器
 
+Jenkins 可用 `bash ./package.sh --list-modules --format=tsv` 获取四列模块清单（序号、模块路径、服务名、Helm Key）。stdout 仅包含 TSV 数据，诊断信息写入 stderr；解析失败时应停止发布。
+
 1. **构建并启动：**
    ```bash
    # 进入项目根目录

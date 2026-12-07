@@ -28,6 +28,7 @@ cpu_cores=2  # 默认值
 
 # 功能开关
 ENABLE_DEPENDENCY_ANALYSIS=false  # 是否启用依赖分析（默认关闭）
+OUTPUT_FORMAT=""  # --list-modules 输出格式：table（默认）或 tsv
 
 # 获取CPU核心数的函数
 get_cpu_cores() {
@@ -230,6 +231,10 @@ parse_arguments() {
                 list_modules=true
                 shift
                 ;;
+            --format=*)
+                OUTPUT_FORMAT="${1#--format=}"
+                shift
+                ;;
             --dry-run)
                 dry_run=true
                 shift
@@ -260,7 +265,7 @@ parse_arguments() {
     fi
     
     if [[ "$list_modules" == true ]]; then
-        list_available_modules
+        list_available_modules "$OUTPUT_FORMAT"
         exit 0
     fi
 
@@ -308,13 +313,69 @@ count_deployable_modules() {
     echo $count
 }
 
+# 从 pom.xml 提取 artifactId 作为服务名
+get_service_name_from_pom() {
+    local pom_file=$1
+    # 跳过 <parent> 块内的 artifactId，取模块自身的 artifactId
+    awk '/<\/parent>/{found=1} found && /<artifactId>/{gsub(/.*<artifactId>|<\/artifactId>.*/,""); print; exit}' "$pom_file" 2>/dev/null
+}
+
 # 列出所有可用模块
+# 无 format 参数：输出全量模块列表（含 [✓] 可部署标记）
+# format=tsv：输出可部署模块 TSV（序号/模块路径/服务名/Helm Key），供 CI 解析
 list_available_modules() {
-    log_info "应用服务模块列表:"
+    local output_format="${1:-}"
 
     # 查找所有包含模块定义的 pom.xml 文件
     local pom_files
     pom_files=$(find_pom_files_with_modules)
+
+    # 指定 format=tsv 时只输出可部署模块 TSV
+    if [ -n "$output_format" ]; then
+        case "$output_format" in
+            tsv)
+                local order=0
+                while IFS= read -r pom_file; do
+                    [ -z "$pom_file" ] && continue
+                    local module_dir=$(dirname "$pom_file")
+                    local relative_path=""
+                    if [ "$module_dir" != "$PROJECT_ROOT_DIR" ]; then
+                        relative_path=$(echo "$module_dir" | sed "s|^$PROJECT_ROOT_DIR/||")
+                    fi
+
+                    while IFS= read -r module_name; do
+                        local full_module_path
+                        if [ -z "$relative_path" ]; then
+                            full_module_path="$module_name"
+                        else
+                            full_module_path="$relative_path/$module_name"
+                        fi
+
+                        local module_path
+                        if [ -z "$relative_path" ]; then
+                            module_path="$PROJECT_ROOT_DIR/$module_name"
+                        else
+                            module_path="$PROJECT_ROOT_DIR/$relative_path/$module_name"
+                        fi
+
+                        if [ -d "$module_path" ] && has_assembly_plugin "$module_path/pom.xml"; then
+                            order=$((order + 1))
+                            local service_name
+                            service_name=$(get_service_name_from_pom "$module_path/pom.xml")
+                            [ -z "$service_name" ] && service_name="$module_name"
+                            printf '%s\t%s\t%s\t%s\n' "$order" "$full_module_path" "$service_name" "$service_name"
+                        fi
+                    done < <(grep -E "<module>[^<]*</module>" "$pom_file" | sed -E "s/.*<module>([^<]+)<\/module>.*/\1/")
+                done <<< "$pom_files"
+                ;;
+            *)
+                die "不支持的输出格式: ${output_format}。支持 tsv"
+                ;;
+        esac
+        return
+    fi
+
+    log_info "应用服务模块列表:"
 
     # 先统计可部署模块数量
     local deployable_count

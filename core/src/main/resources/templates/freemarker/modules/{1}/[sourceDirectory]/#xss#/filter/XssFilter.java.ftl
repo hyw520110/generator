@@ -4,15 +4,10 @@ import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
-<#if global.javaVersion == '8' || global.javaVersion == '11'>
-import javax.servlet.*;
-import javax.servlet.annotation.WebFilter;
-import javax.servlet.http.HttpServletRequest;
-<#else>
-import jakarta.servlet.*;
-import jakarta.servlet.annotation.WebFilter;
-import jakarta.servlet.http.HttpServletRequest;
-</#if>
+<#assign servletPkg = (global.javaVersion == '8' || global.javaVersion == '11') ? 'javax' : 'jakarta'>
+import ${servletPkg}.servlet.*;
+import ${servletPkg}.servlet.annotation.WebFilter;
+import ${servletPkg}.servlet.http.HttpServletRequest;
 import java.io.IOException;
 
 /**

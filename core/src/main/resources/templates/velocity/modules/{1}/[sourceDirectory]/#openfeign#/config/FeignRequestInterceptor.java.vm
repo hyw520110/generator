@@ -6,7 +6,12 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
-import javax.servlet.http.HttpServletRequest;
+#if($global.javaVersion == '8' || $global.javaVersion == '11')
+#set($servletPkg = 'javax')
+#else
+#set($servletPkg = 'jakarta')
+#end
+import ${servletPkg}.servlet.http.HttpServletRequest;
 
 @Configuration
 public class FeignRequestInterceptor implements RequestInterceptor {

@@ -4,13 +4,9 @@ import ${global.rootPackage}.${global.projectName}.${moduleName}.config.tenant.T
 import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.ModelAndView;
 
-<#if global.javaVersion == '8' || global.javaVersion == '11'>
-import javax.servlet.http.HttpServletRequest;
-import javax.servlet.http.HttpServletResponse;
-<#else>
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
-</#if>
+<#assign servletPkg = (global.javaVersion == '8' || global.javaVersion == '11') ? 'javax' : 'jakarta'>
+import ${servletPkg}.servlet.http.HttpServletRequest;
+import ${servletPkg}.servlet.http.HttpServletResponse;
 
 /**
  * 租户拦截器

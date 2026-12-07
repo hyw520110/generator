@@ -9,7 +9,7 @@
           <div class="content-title">
             {{ timeFix }}，{{ user.name }}<span class="welcome-text">，{{ welcome }}</span>
           </div>
-          <div>前端工程师 | 蚂蚁金服 - 某某某事业群 - VUE平台</div>
+          <div>前端工程师 | 某某某事业群 - VUE平台</div>
         </div>
       </div>
     </template>
@@ -35,7 +35,7 @@
             :loading="loading"
             style="margin-bottom: 24px;"
             :bordered="false"
-            title="进行中的项目"
+            title="工程概览"
             :body-style="{ padding: 0 }">
             <a slot="extra">全部项目</a>
             <div>
@@ -92,6 +92,11 @@
               <a>操作五</a>
               <a>操作六</a>
               <a-button size="small" type="primary" ghost icon="plus">添加</a-button>
+            </div>
+          </a-card>
+          <a-card title="运行检查" style="margin-bottom: 24px" :bordered="false" :body-style="{padding: 0}">
+            <div class="item-group">
+              <a-button size="small" type="primary" ghost icon="plus" @click="runCheck">运行检查</a-button>
             </div>
           </a-card>
           <a-card
@@ -219,7 +224,7 @@ export default {
   },
   methods: {
     getProjects () {
-      this.$http.get('/list/search/projects')
+      this.$http.get('/project/list')
         .then(res => {
           this.projects = res.result && res.result.data
           this.loading = false
@@ -240,7 +245,7 @@ export default {
     initRadar () {
       this.radarLoading = true
 
-      this.$http.get('/workplace/radar')
+      this.$http.get('/dashboard/radar')
         .then(res => {
           const fields = ['个人', '团队', '部门']
           this.radarData = (res.result || []).flatMap(row => fields.map(field => ({
@@ -250,6 +255,9 @@ export default {
           })))
           this.radarLoading = false
         })
+    },
+    runCheck () {
+      this.$router.push('/check/list')
     }
   }
 }

@@ -1,5 +1,6 @@
 package ${controllerPackage!};
 
+<#assign sqlType = sqlType!"">
 import io.swagger.v3.oas.annotations.tags.Tag;
 import io.swagger.v3.oas.annotations.Operation;
 import java.util.List;

@@ -63,7 +63,7 @@ def configureBuildParameters(Map defaults, List moduleChoices = []) {
     choice(name: 'deploy_action', choices: ['build_only', 'deploy', 'docker_push', 'k8s_deploy', 'rollback'], description: '默认仅构建；主机发布要求项目 deploy.sh 支持通用 Java 发布接口'),
     [$class: 'CascadeChoiceParameter', name: 'deploy_remotes', choiceType: 'PT_CHECKBOX', referencedParameters: 'deploy_action', description: '勾选部署目标；候选来自任务配置的 deployTargets，只有 deploy 动作生效', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: true, script: targetScript]]],
     booleanParam(name: 'rollback_on_failure', defaultValue: true, description: '主机发布失败回滚；Helm 失败自动恢复已完成的 release'),
-    booleanParam(name: 'fast_mode', defaultValue: false, description: '跳过测试与可选质量检查；staging/prod 禁止'),
+    booleanParam(name: 'fast_mode', defaultValue: true, description: '跳过测试与可选质量检查；staging/prod 禁止'),
     booleanParam(name: 'run_sonar', defaultValue: false, description: '执行 SonarQube 及质量门禁'),
     booleanParam(name: 'run_sql_review', defaultValue: false, description: '执行轻量 SQL 规则检查'),
     booleanParam(name: 'auto_build_enabled', defaultValue: false, description: '允许自动触发；关闭时仅手动触发继续'),

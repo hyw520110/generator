@@ -11,12 +11,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Component;
 
 #if($global.javaVersion == '8' || $global.javaVersion == '11')
-import javax.servlet.http.HttpServletRequest;
-import javax.servlet.http.HttpServletResponse;
+#set($servletPkg = 'javax')
 #else
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
+#set($servletPkg = 'jakarta')
 #end
+import ${servletPkg}.servlet.http.HttpServletRequest;
+import ${servletPkg}.servlet.http.HttpServletResponse;
 
 import java.util.HashMap;
 import java.util.Map;

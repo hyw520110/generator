@@ -4,10 +4,11 @@ import com.alibaba.excel.EasyExcel;
 import com.alibaba.excel.write.style.column.LongestMatchColumnWidthStyleStrategy;
 
 #if($global.javaVersion == '8' || $global.javaVersion == '11')
-import javax.servlet.http.HttpServletResponse;
+#set($servletPkg = 'javax')
 #else
-import jakarta.servlet.http.HttpServletResponse;
+#set($servletPkg = 'jakarta')
 #end
+import ${servletPkg}.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.util.List;

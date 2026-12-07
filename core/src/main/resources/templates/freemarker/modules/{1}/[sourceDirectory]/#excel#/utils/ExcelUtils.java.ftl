@@ -3,11 +3,8 @@ package ${packagePath};
 import com.alibaba.excel.EasyExcel;
 import com.alibaba.excel.write.style.column.LongestMatchColumnWidthStyleStrategy;
 
-<#if global.javaVersion == '8' || global.javaVersion == '11'>
-import javax.servlet.http.HttpServletResponse;
-<#else>
-import jakarta.servlet.http.HttpServletResponse;
-</#if>
+<#assign servletPkg = (global.javaVersion == '8' || global.javaVersion == '11') ? 'javax' : 'jakarta'>
+import ${servletPkg}.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.util.List;

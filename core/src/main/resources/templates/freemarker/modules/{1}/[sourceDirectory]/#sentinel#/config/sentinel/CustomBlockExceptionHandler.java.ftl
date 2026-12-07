@@ -10,13 +10,9 @@ import com.alibaba.csp.sentinel.slots.system.SystemBlockException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Component;
 
-<#if global.javaVersion == '8' || global.javaVersion == '11'>
-import javax.servlet.http.HttpServletRequest;
-import javax.servlet.http.HttpServletResponse;
-<#else>
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
-</#if>
+<#assign servletPkg = (global.javaVersion == '8' || global.javaVersion == '11') ? 'javax' : 'jakarta'>
+import ${servletPkg}.servlet.http.HttpServletRequest;
+import ${servletPkg}.servlet.http.HttpServletResponse;
 
 import java.util.HashMap;
 import java.util.Map;

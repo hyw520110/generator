@@ -1,6 +1,8 @@
 package ${entityPackage!};
 
 
+<#assign sqlType = sqlType!"">
+<#assign isPlus = (sqlType == "plus") || (mapperType?? && mapperType == "plus")>
 <#list table.importPackages as pkg>
 import ${pkg!};
 </#list>
@@ -9,7 +11,7 @@ import ${entityPackage!}.${superEntityClass!};
 <#else>
 import java.io.Serializable;
 </#if>
-<#if sqlType?? && sqlType == "plus">
+<#if isPlus>
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
@@ -23,10 +25,10 @@ import io.swagger.v3.oas.annotations.media.Schema;
 <#if table.comment??>
 @Schema(name = "${(className!'')?j_string}", description = "${(table.comment!'')?j_string}")
 </#if>
-<#if sqlType?? && sqlType == "plus">
+<#if isPlus>
 @TableName("${table.name!}")
 </#if>
-public class ${className!} <#if superEntityClass??> extends ${superEntityClass!}<#if sqlType?? && sqlType == "plus"><${className!}></#if><#else> implements Serializable </#if>{
+public class ${className!} <#if superEntityClass??> extends ${superEntityClass!}<#if isPlus><${className!}></#if><#else> implements Serializable </#if>{
 
     private static final long serialVersionUID = 1L;
 
@@ -44,7 +46,7 @@ public class ${className!} <#if superEntityClass??> extends ${superEntityClass!}
 
 
 
-<#if sqlType?? && sqlType == "plus">
+<#if isPlus>
 <#if field.primarykey>
 <#if table.primaryKeyCount == 1>
 	@TableId(value = "${field.name!}", type = IdType.AUTO)
@@ -112,7 +114,7 @@ public class ${className!} <#if superEntityClass??> extends ${superEntityClass!}
         this.${field.propertyName!} = ${field.propertyName!};
     }
 </#list>
-<#if sqlType?? && sqlType == "plus">
+<#if isPlus>
 <#if table.primaryKeyCount == 1>
 	@Override
 	public ${table.primaryKeyField.propertyType!} pkVal() {

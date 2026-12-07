@@ -2,8 +2,9 @@ package ${rootPackage}.common.handler;
 
 import ${rootPackage}.core.exception.BusinessException;
 import ${rootPackage}.core.result.Result;
-import jakarta.validation.ConstraintViolation;
-import jakarta.validation.ConstraintViolationException;
+<#assign validationPkg = (global.javaVersion == '8' || global.javaVersion == '11') ? 'javax' : 'jakarta'>
+import ${validationPkg}.validation.ConstraintViolation;
+import ${validationPkg}.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.validation.BindException;
 import org.springframework.validation.FieldError;

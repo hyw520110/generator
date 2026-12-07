@@ -3,12 +3,12 @@ package ${packagePath};
 import org.springframework.util.StringUtils;
 
 #if($global.javaVersion == '8' || $global.javaVersion == '11')
-import javax.servlet.http.HttpServletRequest;
-import javax.servlet.http.HttpServletRequestWrapper;
+#set($servletPkg = 'javax')
 #else
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletRequestWrapper;
+#set($servletPkg = 'jakarta')
 #end
+import ${servletPkg}.servlet.http.HttpServletRequest;
+import ${servletPkg}.servlet.http.HttpServletRequestWrapper;
 
 /**
  * XSS过滤处理

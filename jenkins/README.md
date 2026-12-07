@@ -4,7 +4,7 @@
 
 构建页面选择分支、环境、mvnd/mvn、模块、部署目标及通知。路径、凭据、质量服务、镜像仓库及 Helm Chart 在 Jenkinsfile 的 pipelineDefaults/settings 或 Agent 环境配置；不展示为技术参数。源码地址为空时沿用任务 SCM；填写地址时必须明确分支。
 
-buildArgs 一行一个参数，附加选项须由构建入口支持。模块发现使用 package.sh 四列 TSV 接口，诊断写 stderr。Java 主机发布调用 deploy.sh，使用带版本的 tar.gz 服务包；ZIP 包同时保留。单容器及 Compose 使用根目录 container.sh，与主机部署独立。
+buildArgs 一行一个参数，附加选项须由构建入口支持。模块发现使用 package.sh 四列 TSV 接口，诊断写 stderr。构建默认使用不带 deploy-app 标签的节点，settings.build_node_label 可指定构建标签表达式。主机发布将带版本的 tar.gz 服务包、SHA256 和配套脚本经 Jenkins 节点通道传送到所选在线 deploy-app 节点，再调用 deploy.sh 执行该节点的本机部署；复用节点连接配置，无需部署节点安装 Git 或 Maven。ZIP 包同时保留。单容器及 Compose 使用根目录 container.sh，与主机部署独立。
 
 sonarqube/ 和 owasp/ 提供独立质量任务。漏洞豁免模板为空，项目规则必须单独复核。通知使用 Jenkins Secret Text 凭据；默认未配置时跳过。插件脚本默认只读状态，--dry-run 不联网，--install 才提交安装且不自动重启。
 

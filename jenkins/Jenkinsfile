@@ -211,8 +211,68 @@ set -euo pipefail
     }
 }
 
+// 构建节点准备制品，部署节点通过 Jenkins 通道接收并执行本机发布。
+def deployHostServices(Map buildOptions, def helpers) {
+    sh '''#!/usr/bin/env bash
+set -euo pipefail
+python3 "$JENKINS_HELPER_DIR/ci/archive_services.py" --workspace "$WORKSPACE" --services .jenkins-selected-services.tsv --output ".ci-artifacts/$BUILD_NUMBER"
+'''
+    archiveArtifacts artifacts: ".ci-artifacts/${env.BUILD_NUMBER}/**", fingerprint: true, allowEmptyArchive: false
+    for (file in ['deploy.sh', 'start.sh', 'stop.sh', 'status.sh']) {
+        if (!fileExists(file)) error "主机发布缺少配套脚本: ${file}"
+    }
+    def transferName = "host-deploy-${env.BUILD_NUMBER}"
+    stash name: transferName, includes: "deploy.sh,start.sh,stop.sh,status.sh,skywalking-agent.sh,.service-order.conf,.ci-artifacts/${env.BUILD_NUMBER}/**", useDefaultExcludes: false
+    def targets = buildOptions.deploy_remotes.tokenize(',').collect { it.trim() }.findAll { it }
+    def deployEnvironment = [
+        'REMOTES_STR=',
+        "SERVICE_NAMES=${env.TARGET_SERVICES ?: ''}",
+        "DEPLOY_BASE_DIR=${buildOptions.deploy_base_dir?.trim() ?: ''}",
+        "CUSTOM_JVM_OPTS=${buildOptions.deploy_jvm_opts?.trim() ?: ''}",
+        "STARTUP_TIMEOUT=${buildOptions.deploy_startup_timeout?.trim() ?: '60'}",
+        "MAVEN_PROFILE=${buildOptions.profile ?: 'dev'}",
+        "DEPLOY_BRANCH_NAMESPACE=${env.SAFE_BRANCH ?: ''}",
+        "FORCE_DEPLOYMENT=${buildOptions.force_host_deploy ? 'true' : 'false'}",
+        "PERFORM_ROLLBACK=${buildOptions.rollback_on_failure ? 'true' : 'false'}"
+    ]
+    if (buildOptions.profile == 'dev' && !buildOptions.rolling_host_deploy) {
+        deployEnvironment += 'STARTUP_STABILIZE_SECONDS=0'
+    }
+    def failFastArg = (buildOptions.rolling_host_deploy || buildOptions.profile != 'dev') ? '--fail-fast' : ''
+    for (target in targets) {
+        if (!nodesByLabel(label: 'deploy-app', offline: false).contains(target)) error "部署节点已离线或标签无效: ${target}"
+        echo "通过 Jenkins 节点通道发布: ${target}；当前节点成功后继续下一台"
+        node(target) {
+            ws("${pwd()}@deploy-${env.BUILD_NUMBER}") {
+                try {
+                    unstash transferName
+                    withEnv(deployEnvironment + ["WORKSPACE=${pwd()}"]) {
+                        sh """#!/usr/bin/env bash
+set -euo pipefail
+bash ./deploy.sh --skip-build --src-dir "\$WORKSPACE/.ci-artifacts/\$BUILD_NUMBER" ${failFastArg}
+"""
+                        if (buildOptions.rolling_host_deploy && buildOptions.rolling_gateway_port?.trim()) {
+                            def port = buildOptions.rolling_gateway_port.trim()
+                            if (!(port ==~ /[0-9]+/) || port.toInteger() < 1 || port.toInteger() > 65535) error '滚动发布健康检查端口无效'
+                            def path = buildOptions.rolling_health_path?.trim() ?: ''
+                            if (path) {
+                                if (!path.startsWith('/') || path.contains('\n') || path.contains('\r')) error '滚动发布健康检查路径无效'
+                                sh "curl -fsS --connect-timeout 5 --max-time 15 --retry 2 ${helpers.shellQuote('http://127.0.0.1:' + port + path)}"
+                            } else {
+                                sh "timeout 5 bash -c ${helpers.shellQuote('</dev/tcp/127.0.0.1/' + port)}"
+                            }
+                        }
+                    }
+                } finally {
+                    deleteDir()
+                }
+            }
+        }
+    }
+}
+
 pipeline {
-    agent any
+    agent { label "${pipelineDefaults.settings?.build_node_label ?: '!deploy-app'}" }
     options {
         skipDefaultCheckout(true)
         // 需要安装 AnsiColor 插件：https://plugins.jenkins.io/ansicolor/
@@ -591,42 +651,7 @@ set -euo pipefail
             }
             steps {
                 script {
-                    sh '''#!/usr/bin/env bash
-set -euo pipefail
-python3 "$JENKINS_HELPER_DIR/ci/archive_services.py" --workspace "$WORKSPACE" --services .jenkins-selected-services.tsv --output ".ci-artifacts/$BUILD_NUMBER"
-'''
-                    archiveArtifacts artifacts: ".ci-artifacts/${env.BUILD_NUMBER}/**", fingerprint: true, allowEmptyArchive: false
-                    def hostDeployFailFastArg = (buildOptions.rolling_host_deploy || buildOptions.profile != 'dev') ? '--fail-fast' : ''
-                    def hostDeployFailurePolicyText = buildOptions.rolling_host_deploy
-                        ? '主机部署策略: 逐台滚动发布；当前节点部署及 Gateway 健康检查通过后才继续下一台，失败立即停止'
-                        : (buildOptions.profile == 'dev'
-                            ? '主机部署失败策略: dev 环境单服务启动失败不中断后续服务部署'
-                            : "主机部署失败策略: ${buildOptions.profile} 环境单服务启动失败将中断部署")
-                    echo hostDeployFailurePolicyText
-                    def startupStabilizeEnv = (buildOptions.profile == 'dev' && !buildOptions.rolling_host_deploy) ? 'STARTUP_STABILIZE_SECONDS=0' : ''
-                    def remoteHealthPort = buildOptions.rolling_host_deploy ? (buildOptions.rolling_gateway_port?.trim() ?: '') : ''
-                    def remoteHealthPath = buildOptions.rolling_host_deploy ? (buildOptions.rolling_health_path?.trim() ?: '') : ''
-                    def publishHost = {
-                        sh """#!/usr/bin/env bash
-set -euo pipefail
-                        TARGET_SERVICES=${helpers.shellQuote(env.TARGET_SERVICES ?: '')} \\
-                        SERVICE_NAMES=${helpers.shellQuote(env.TARGET_SERVICES ?: '')} \\
-                        REMOTES_STR=${helpers.shellQuote(buildOptions.deploy_remotes?.trim() ?: '')} \\
-                        DEPLOY_BASE_DIR=${helpers.shellQuote(buildOptions.deploy_base_dir?.trim() ?: '')} \\
-                        CUSTOM_JVM_OPTS=${helpers.shellQuote(buildOptions.deploy_jvm_opts?.trim() ?: '')} \\
-                        STARTUP_TIMEOUT=${helpers.shellQuote(buildOptions.deploy_startup_timeout?.trim() ?: '')} \\
-                        MAVEN_PROFILE=${helpers.shellQuote(buildOptions.profile ?: 'dev')} \\
-                        FORCE_DEPLOYMENT=${buildOptions.force_host_deploy ? 'true' : 'false'} \\
-                        PERFORM_ROLLBACK=${buildOptions.rollback_on_failure ? 'true' : 'false'} \\
-                        REMOTE_HEALTH_PORT=${helpers.shellQuote(remoteHealthPort)} \\
-                        REMOTE_HEALTH_PATH=${helpers.shellQuote(remoteHealthPath)} \\
-                        ${startupStabilizeEnv} \\
-                        ./deploy.sh -P ${helpers.shellQuote(buildOptions.profile ?: 'dev')} --skip-build --src-dir "\$WORKSPACE/.ci-artifacts/\${BUILD_NUMBER}" ${hostDeployFailFastArg}
-                    """
-                    }
-                    if (buildOptions.ssh_credentials_id?.trim()) {
-                        withCredentials([sshUserPrivateKey(credentialsId: buildOptions.ssh_credentials_id, keyFileVariable: 'DEPLOY_SSH_KEY')]) { publishHost() }
-                    } else { publishHost() }
+                    deployHostServices(buildOptions, helpers)
                 }
             }
         }

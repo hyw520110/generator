@@ -238,7 +238,7 @@ python3 "$JENKINS_HELPER_DIR/ci/archive_services.py" --workspace "$WORKSPACE" --
     echo "部署失败策略: ${abortOnFailure ? '失败中止' : '失败继续，最后汇总失败'}"
     for (target in targets) {
         try {
-            if (!nodesByLabel(label: 'deploy-app', offline: false).contains(target)) error "部署节点已离线或标签无效: ${target}"
+            if (!jenkins.model.Jenkins.get().getNode(target)?.toComputer()?.online) error "部署节点已离线: ${target}"
             echo "通过 Jenkins 节点通道发布: ${target}；逐台执行部署"
             node(target) {
                 ws("${pwd()}@deploy-${env.BUILD_NUMBER}") {
@@ -585,7 +585,7 @@ bash docker_deploy.sh run --image eclipse-temurin:21-jre-alpine --name ${svc} --
                         def failedTargets = []
                         for (target in targets) {
                             try {
-                                if (!nodesByLabel(label: 'deploy-app', offline: false).contains(target)) error "部署节点已离线或标签无效: ${target}"
+                                if (!jenkins.model.Jenkins.get().getNode(target)?.toComputer()?.online) error "部署节点已离线: ${target}"
                                 node(target) {
                                     ws("${pwd()}@docker-compose-${env.BUILD_NUMBER}") {
                                         try {

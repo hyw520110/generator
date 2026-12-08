@@ -633,8 +633,12 @@ echo "制品: ${jarSource}"
 sh "DOCKER_BUILDKIT=0 docker build -f ${helpers.shellQuote(env.DOCKERFILE_PATH)} --build-arg MODULE=${helpers.shellQuote(row.modulePath)} --build-arg JAR_SOURCE=${helpers.shellQuote(jarSource)} --build-arg JAR_NAME=${helpers.shellQuote(row.serviceName)} -t ${helpers.shellQuote(fullImageName)} ."
 
 
-                        echo ">> 正在推送镜像至仓库..."
-                        sh "docker push ${helpers.shellQuote(fullImageName)}"
+                        if (buildOptions.deploy_action == 'docker_push' || buildOptions.deploy_action == 'k8s_deploy') {
+                            echo ">> 正在推送镜像至仓库..."
+                            sh "docker push ${helpers.shellQuote(fullImageName)}"
+                        } else {
+                            echo ">> docker_deploy 模式跳过推送，镜像已在本地构建"
+                        }
                     }
                 }
             }

@@ -168,11 +168,16 @@ if "${RUN[@]}"; then
         docker cp "$SOURCE_DIR/." "$NAME:/app/" >/dev/null 2>&1 || true
     fi
     if wait_container "$NAME"; then
-    PUBLISHED=true
-    [[ -z "$OLD_NAME" ]] || docker rm "$OLD_NAME" >/dev/null || error '发布已成功，旧容器保留待清理'
-    printf '容器发布成功: %s\n' "$NAME"
+        PUBLISHED=true
+        [[ -z "$OLD_NAME" ]] || docker rm "$OLD_NAME" >/dev/null || error '发布已成功，旧容器保留待清理'
+        printf '容器发布成功: %s\n' "$NAME"
+    else
+        docker rm -f "$NAME" >/dev/null 2>&1 || true
+        error '容器发布失败'
+        exit 1
+    fi
 else
     docker rm -f "$NAME" >/dev/null 2>&1 || true
-    error '容器发布失败'
+    error '容器启动失败'
     exit 1
 fi

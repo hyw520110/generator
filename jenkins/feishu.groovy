@@ -1,7 +1,7 @@
 def call(env, params) {
     return { String result ->
         def status = (result ?: 'SUCCESS').trim().toUpperCase()
-        def policy = params.feishu_notify_policy ?: 'failure_only'
+        def policy = params.notify_policy ?: 'failure_only'
         def allowed = policy == 'always' || (policy == 'failure_or_unstable' && ['FAILURE', 'UNSTABLE'].contains(status)) || (policy == 'failure_only' && status == 'FAILURE')
         if (!allowed) { echo "飞书通知跳过：结果=${status}，策略=${policy}"; return }
         def webhookId = params.feishu_webhook_credentials_id?.trim() ?: env.FEISHU_WEBHOOK_CREDENTIALS_ID

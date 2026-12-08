@@ -27,6 +27,7 @@ public class WebGenerator {
 
 	public static void main(String[] args) {
 		logger.info("正在启动代码生成器 Web 应用...");
+		logger.info("Web 应用构建标记: file-level-diff-verify-20261208（用于验证文件级增量部署）");
 		SpringApplication.run(WebGenerator.class, args);
 		logger.info("代码生成器 Web 应用启动完成");
 	}

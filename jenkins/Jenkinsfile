@@ -48,12 +48,12 @@ def configureBuildParameters(Map defaults, List moduleChoices = []) {
     booleanParam(name: 'run_sonar', defaultValue: false, description: '执行 SonarQube 及质量门禁'),
     booleanParam(name: 'run_sql_review', defaultValue: false, description: '执行轻量 SQL 规则检查'),
     booleanParam(name: 'auto_build_enabled', defaultValue: false, description: '允许自动触发；关闭时仅手动触发继续'),
-    choice(name: 'feishu_notify_policy', choices: ['failure_only', 'failure_or_unstable', 'always', 'disabled'], description: '可选通知策略'),
+    choice(name: 'notify_policy', choices: ['failure_only', 'failure_or_unstable', 'always', 'disabled'], description: '可选通知策略'),
     string(name: 'docker_registry', defaultValue: '', description: 'Docker 镜像仓库地址；docker_run/docker_compose 本机模式可空（默认 local）')
     ]
 }
 
-def visibleParameterNames = ["branch","profile","builder","modules","deploy_action","deploy_remotes","on_failure","fast_mode","run_sonar","run_sql_review","auto_build_enabled","feishu_notify_policy","docker_registry"]
+def visibleParameterNames = ["branch","profile","builder","modules","deploy_action","deploy_remotes","on_failure","fast_mode","run_sonar","run_sql_review","auto_build_enabled","notify_policy","docker_registry"]
 def buildOptions = [
     source_directory: pipelineDefaults.sourceDirectory ?: '', git_url: '', git_credentials_id: '',
     jenkins_dir: 'jenkins', builder: 'mvnd', build_extra_args: pipelineDefaults.buildArgs ?: '',
@@ -68,7 +68,7 @@ def buildOptions = [
     feishu_webhook_credentials_id: '', feishu_secret_credentials_id: '',
     branch: pipelineDefaults.sourceDirectory ? 'WORKTREE' : '', profile: 'dev', modules: '',
     deploy_action: 'deploy_host', deploy_remotes: '', on_failure: 'continue', fast_mode: false,
-    run_sonar: false, run_sql_review: false, auto_build_enabled: false, feishu_notify_policy: 'failure_only'
+    run_sonar: false, run_sql_review: false, auto_build_enabled: false, notify_policy: 'failure_only'
 ] + (pipelineDefaults.settings ?: [:])
 buildOptions += params.findAll { key, value -> visibleParameterNames.contains(key) }
 if (!(buildOptions.builder in ['mvnd', 'mvn'])) error '构建工具必须为 mvnd 或 mvn'

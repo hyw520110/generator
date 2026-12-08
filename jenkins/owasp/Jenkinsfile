@@ -15,7 +15,7 @@ pipeline {
         string(name: 'dependency_track_project', defaultValue: '', description: 'Dependency-Track 项目名称')
         string(name: 'dependency_track_version', defaultValue: 'main', description: '项目版本')
         string(name: 'dependency_track_credentials_id', defaultValue: '', description: '上传 API Key 凭据 ID')
-        choice(name: 'feishu_notify_policy', choices: ['failure_only', 'failure_or_unstable', 'always', 'disabled'], description: '可选通知')
+        choice(name: 'notify_policy', choices: ['failure_only', 'failure_or_unstable', 'always', 'disabled'], description: '可选通知')
         string(name: 'feishu_webhook_credentials_id', defaultValue: '', description: 'Webhook 凭据 ID')
         string(name: 'feishu_secret_credentials_id', defaultValue: '', description: '签名凭据 ID')
     }

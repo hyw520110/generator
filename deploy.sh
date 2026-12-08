@@ -871,16 +871,24 @@ execute_deployment_plan() {
         # 文件级增量：解压一次生成清单，与上次部署的文件清单对比。
         # app jar 用内容 hash（忽略 ZIP 时间戳），同源码重打不会误判为变化。
         # 清单工具不可用时回退到整包 hash 判断（保守方向：宁可多传不漏传）。
-        local pkg_unchanged=false pkg_extract="" new_pm=""
+        local pkg_unchanged=false pkg_extract="" new_pm="" file_diff=""
         if [ "$FORCE_DEPLOYMENT" != true ] && [ -z "$JAR_FILE" ]; then
             if [ -n "$GEN_MANIFEST_SCRIPT" ]; then
                 pkg_extract=$(mktemp -d "${DEPLOY_BASE_DIR}/.pkg-extract.XXXXXX") || pkg_extract=""
                 if [ -n "$pkg_extract" ] && tar -xzf "$p" -C "$pkg_extract" --strip-components=1 2>/dev/null; then
                     new_pm=$(mktemp "${DEPLOY_BASE_DIR}/.pkg-manifest.XXXXXX") || new_pm=""
                     if [ -n "$new_pm" ] && bash "$GEN_MANIFEST_SCRIPT" --dir "$pkg_extract" --service-name "$s" > "$new_pm" 2>/dev/null; then
-                        if [ -z "$(bash "$GEN_MANIFEST_SCRIPT" --diff "${DEPLOY_BASE_DIR}/.deploy-files/${s}.manifest" "$new_pm" 2>/dev/null)" ]; then
+                        file_diff=$(bash "$GEN_MANIFEST_SCRIPT" --diff "${DEPLOY_BASE_DIR}/.deploy-files/${s}.manifest" "$new_pm" 2>/dev/null || true)
+                        if [ -z "$file_diff" ]; then
                             pkg_unchanged=true
-                            log_info "$s 的交付物文件级清单无变化（内容 hash 对比）"
+                            log_info "$s 的交付物文件级清单无变化，跳过部署（内容 hash 对比）"
+                        else
+                            # 关键日志：本次增量实际变化的文件清单
+                            local changed_count changed_list
+                            changed_count=$(grep -c . <<< "$file_diff" || true)
+                            changed_list=$(head -5 <<< "$file_diff" | tr '\n' ' ')
+                            [ "$changed_count" -gt 5 ] && changed_list+="...等 $changed_count 个文件"
+                            log_info "$s 文件级增量: $changed_count 个文件变化 -> $changed_list"
                         fi
                     fi
                 fi
@@ -1055,7 +1063,7 @@ distribute_to_remote() {
     done
     files+=("$checksums")
     log_info "正在同步文件 (共 ${#files[@]} 个, 总大小 $(format_file_size $total_b))..."
-    log_info "远程同步命令: rsync -rt --itemize-changes --progress -e '${RSYNC_SSH}' ${#files[@]}文件 -> ${remote}:${r_tmp}/"
+    log_debug "远程同步命令: rsync -rt --itemize-changes -e '${RSYNC_SSH}' ${#files[@]}文件 -> ${remote}:${r_tmp}/"
     local s_start=$(get_now_ms); local r_args=(-rt --itemize-changes --progress -e "$RSYNC_SSH"); local r_log=$(mktemp)
     if ! rsync "${r_args[@]}" "${files[@]}" "${remote}:${r_tmp}/" 2>&1 | tee "$r_log"; then
         log_error "文件同步失败到远程主机: $remote"

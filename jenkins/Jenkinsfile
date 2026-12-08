@@ -72,7 +72,7 @@ def configureBuildParameters(Map defaults, List moduleChoices = []) {
     ]
 }
 
-def visibleParameterNames = ["branch","profile","builder","modules","deploy_action","deploy_remotes","rollback_on_failure","fast_mode","run_sonar","run_sql_review","auto_build_enabled","feishu_notify_policy"]
+def visibleParameterNames = ["branch","profile","builder","modules","deploy_action","deploy_remotes","rollback_on_failure","fast_mode","run_sonar","run_sql_review","auto_build_enabled","feishu_notify_policy","docker_registry"]
 def buildOptions = [
     source_directory: pipelineDefaults.sourceDirectory ?: '', git_url: '', git_credentials_id: '',
     jenkins_dir: 'jenkins', builder: 'mvnd', build_extra_args: pipelineDefaults.buildArgs ?: '',

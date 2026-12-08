@@ -515,7 +515,7 @@ PY
                     // 解压 tar.gz 到临时目录供 docker cp 使用
                     def selectedRows = helpers.parseDeployableRows(readFile('.jenkins-selected-services.tsv'))
                     for (row in selectedRows) {
-                        def tarPath = sh(script: "find ./${row.modulePath.removePrefix('./')}/target -name '*-bin.tar.gz' -type f | head -1", returnStdout: true).trim()
+                        def tarPath = sh(script: "find ./${row.modulePath.startsWith('./') ? row.modulePath.substring(2) : row.modulePath}/target -name '*-bin.tar.gz' -type f | head -1", returnStdout: true).trim()
                         if (!tarPath) { error "未找到 ${row.serviceName} 的 tar.gz 制品" }
                         def extractDir = "target/extracted-${row.serviceName}"
                         sh "rm -rf ${extractDir} && mkdir -p ${extractDir} && tar xzf ${tarPath} -C ${extractDir} --strip-components=1"

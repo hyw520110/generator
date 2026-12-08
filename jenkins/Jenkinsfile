@@ -627,25 +627,11 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
 
                         echo ">> 正在为 [${row.serviceName}] 构建镜像: ${fullImageName}"
 
-                        sh """#!/usr/bin/env bash
-set -euo pipefail
-# 查找 module target 下的 tar.gz 制品（package.sh 产出，主机部署与 Docker 复用）
-JAR_SOURCE=""
-for f in ${row.modulePath}/target/*-bin.tar.gz; do
-    [ -f "$f" ] && JAR_SOURCE="$f" && break
-done
-if [ -z "$JAR_SOURCE" ]; then
-    echo "未找到 ${row.modulePath}/target/*-bin.tar.gz，请先执行 package.sh 构建" >&2
-    exit 1
-fi
-echo "制品: $JAR_SOURCE"
-docker build \\
-    -f ${helpers.shellQuote(env.DOCKERFILE_PATH)} \\
-    --build-arg MODULE=${helpers.shellQuote(row.modulePath)} \\
-    --build-arg JAR_SOURCE=${helpers.shellQuote(JAR_SOURCE)} \\
-    --build-arg JAR_NAME=${helpers.shellQuote(row.serviceName)} \\
-    -t ${helpers.shellQuote(fullImageName)} .
-"""
+                        def jarSource = sh(returnStdout: true, script: "find ${row.modulePath}/target -name '-*-bin.tar.gz' -type f | head -1").trim()
+if (!jarSource) error "未找到 ${row.modulePath}/target/*-bin.tar.gz，请先执行 package.sh 构建"
+echo "制品: ${jarSource}"
+sh "DOCKER_BUILDKIT=0 docker build -f ${helpers.shellQuote(env.DOCKERFILE_PATH)} --build-arg MODULE=${helpers.shellQuote(row.modulePath)} --build-arg JAR_SOURCE=${helpers.shellQuote(jarSource)} --build-arg JAR_NAME=${helpers.shellQuote(row.serviceName)} -t ${helpers.shellQuote(fullImageName)} ."
+
 
                         echo ">> 正在推送镜像至仓库..."
                         sh "docker push ${helpers.shellQuote(fullImageName)}"

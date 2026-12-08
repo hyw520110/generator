@@ -531,13 +531,23 @@ PY
                 script {
                     if (!fileExists('docker_deploy.sh')) error '缺少容器发布入口 docker_deploy.sh'
                     def selectedRows = helpers.parseDeployableRows(readFile('.jenkins-selected-services.tsv'))
+                    def deployFailed = []
                     for (row in selectedRows) {
                         def extractDir = env."EXTRACT_DIR_${row.serviceName}"
                         echo ">> 单容器部署: ${row.serviceName} (基础镜像 + source-dir)"
-                        sh """#!/usr/bin/env bash
+                        try {
+                            sh """#!/usr/bin/env bash
 set -euo pipefail
 bash docker_deploy.sh run --image eclipse-temurin:21-jre-alpine --name ${row.serviceName} --port 8082:8082 --profile "${buildOptions.profile ?: 'docker'}" --source-dir "${extractDir}" --command "java -jar lib/${row.serviceName}.jar" --health-url "http://127.0.0.1:8082/v1/gen/health" --wait 120
 """
+                        } catch (err) {
+                            echo ">> 部署失败: ${row.serviceName} - ${err}"
+                            deployFailed << row.serviceName
+                            if (failurePolicy == 'abort') { error "部署中止: ${row.serviceName} 失败" }
+                        }
+                    }
+                    if (deployFailed) {
+                        error "以下服务部署失败: ${deployFailed.join(', ')}"
                     }
                 }
             }

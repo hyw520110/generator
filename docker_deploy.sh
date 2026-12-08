@@ -3,7 +3,7 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MODE="${1:-help}"; [[ $# -eq 0 ]] || shift
-DRY_RUN=false IMAGE="" NAME="" PORT="8080:8080" JVM="" PROFILE="" NETWORK="" SOURCE_DIR="" COMMAND="" AGENT_DIR=""
+DRY_RUN=false IMAGE="" NAME="" PORT="" JVM="" PROFILE="" NETWORK="" SOURCE_DIR="" COMMAND="" AGENT_DIR=""
 AGENT_NAME="" AGENT_BACKEND="" DIRECTORY="$SCRIPT_DIR" ACTION=up
 AGENT_JAR="${CONTAINER_SKYWALKING_AGENT_JAR:-/opt/skywalking-agent/skywalking-agent.jar}"
 HEALTH_URL="" WAIT_SECONDS=60 PURGE=false ENV_FILE=""
@@ -66,9 +66,6 @@ if [[ "$MODE" == run ]]; then
             [[ ${#number} -le 5 ]] && (( 10#$number >= 1 && 10#$number <= 65535 )) || { error '端口超出范围'; exit 1; }
         done
     fi
-    for number in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; do
-        [[ ${#number} -le 5 ]] && (( 10#$number >= 1 && 10#$number <= 65535 )) || { error '端口超出范围'; exit 1; }
-    done
     [[ "$DRY_RUN" != true ]] || { printf '预览: 发布镜像 %s 到容器 %s，端口 %s\n' "$IMAGE" "$NAME" "$PORT"; exit 0; }
 else
     DIRECTORY=$(cd "$DIRECTORY" && pwd -P) || { error 'Compose 目录不存在'; exit 1; }

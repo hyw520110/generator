@@ -89,19 +89,21 @@ detect_port() {
     # 2. 检查独立文件 application.properties
     port=$(grep -E '^server\.port[[:space:]]*=[[:space:]]*([0-9]+)' "$dir/application.properties" 2>/dev/null | head -1 | grep -oE '[0-9]+') || true
     [ -n "$port" ] && { echo "$port"; return 0; }
-    # 3. 从 jar 内读取 (lib/*.jar)
-    local jar
-    jar=$(find "$dir/lib" -name "*.jar" -type f 2>/dev/null | head -1)
-    if [ -n "$jar" ] && command -v unzip >/dev/null 2>&1; then
-        # application.yml 在 jar 根目录（thin jar）
-        port=$(unzip -p "$jar" "application.yml" 2>/dev/null | grep -E '^[[:space:]]*port:[[:space:]]*([0-9]+)' | head -1 | grep -oE '[0-9]+') || true
-        [ -n "$port" ] && { echo "$port"; return 0; }
-        # application.properties 在 jar 根目录
-        port=$(unzip -p "$jar" "application.properties" 2>/dev/null | grep -E '^server\.port[[:space:]]*=[[:space:]]*([0-9]+)' | head -1 | grep -oE '[0-9]+') || true
-        [ -n "$port" ] && { echo "$port"; return 0; }
-        # BOOT-INF/classes/ (fat jar fallback)
-        port=$(unzip -p "$jar" "BOOT-INF/classes/application.yml" 2>/dev/null | grep -E '^[[:space:]]*port:[[:space:]]*([0-9]+)' | head -1 | grep -oE '[0-9]+') || true
-        [ -n "$port" ] && { echo "$port"; return 0; }
+    # 3. 从 jar 内读取 (遍历 lib/ 下所有 jar)
+    if command -v unzip >/dev/null 2>&1; then
+        local jar
+        for jar in "$dir"/lib/*.jar; do
+            [ -f "$jar" ] || continue
+            # application.yml 在 jar 根目录（thin jar）
+            port=$(unzip -p "$jar" "application.yml" 2>/dev/null | grep -E '^[[:space:]]*port:[[:space:]]*([0-9]+)' | head -1 | grep -oE '[0-9]+') || true
+            [ -n "$port" ] && { echo "$port"; return 0; }
+            # application.properties 在 jar 根目录
+            port=$(unzip -p "$jar" "application.properties" 2>/dev/null | grep -E '^server\.port[[:space:]]*=[[:space:]]*([0-9]+)' | head -1 | grep -oE '[0-9]+') || true
+            [ -n "$port" ] && { echo "$port"; return 0; }
+            # BOOT-INF/classes/ (fat jar fallback)
+            port=$(unzip -p "$jar" "BOOT-INF/classes/application.yml" 2>/dev/null | grep -E '^[[:space:]]*port:[[:space:]]*([0-9]+)' | head -1 | grep -oE '[0-9]+') || true
+            [ -n "$port" ] && { echo "$port"; return 0; }
+        done
     fi
     return 1
 }

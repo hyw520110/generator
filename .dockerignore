@@ -14,3 +14,9 @@ node_modules/
 **/target/*-tests.jar
 **/target/classes/
 **/target/generated-sources/
+**/target/test-classes/
+**/target/*-bin.zip
+**/target/*.jar
+**/target/*.jar.original
+**/target/maven-status/
+**/target/archive-tmp/

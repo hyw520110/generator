@@ -8,7 +8,8 @@ AGENT_NAME="" AGENT_BACKEND="" DIRECTORY="$SCRIPT_DIR" ACTION=up
 AGENT_JAR="${CONTAINER_SKYWALKING_AGENT_JAR:-/opt/skywalking-agent/skywalking-agent.jar}"
 HEALTH_URL="" WAIT_SECONDS=60 PURGE=false ENV_FILE=""
 VOLUMES=()
-error() { printf '[ERROR] %s\n' "$*" >&2; }help() {
+error() { printf '[ERROR] %s\n' "$*" >&2; }
+help() {
     cat <<'EOF'
 用法:
   container.sh run --image IMAGE [--name NAME] [--port HOST:CONTAINER]

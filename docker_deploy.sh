@@ -154,7 +154,7 @@ if docker container inspect "$NAME" >/dev/null 2>&1; then
     if ! docker rename "$NAME" "$OLD_NAME"; then docker start "$NAME" >/dev/null || true; exit 1; fi
     OLD_RENAMED=true
 fi
-RUN=(docker run -d --restart=unless-stopped --name "$NAME" -p "$PORT" --add-host=host.docker.internal:host-gateway)
+RUN=(docker run -d --restart=unless-stopped --name "$NAME" -p "$PORT" --workdir /app --add-host=host.docker.internal:host-gateway)
 [[ -z "$ENV_FILE" ]] || RUN+=(--env-file "$ENV_FILE")
 for volume in ${VOLUMES[@]+"${VOLUMES[@]}"}; do RUN+=(--volume "$volume"); done
 if [[ -n "$AGENT_BACKEND" ]]; then

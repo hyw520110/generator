@@ -61,7 +61,7 @@ def configureBuildParameters(Map defaults, List moduleChoices = []) {
     choice(name: 'profile', choices: ['dev', 'test', 'staging', 'prod'], description: '构建 Profile / 部署环境'),
     choice(name: 'builder', choices: ['mvnd', 'mvn'], description: '构建工具：默认 mvnd；mvn 使用普通 Maven'),
     [$class: 'ChoiceParameter', name: 'modules', choiceType: 'PT_CHECKBOX', filterable: true, filterLength: 1, description: '不勾选时由 package.sh 自动检测变更；勾选时构建指定模块及依赖。清单在检出后刷新', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: true, script: moduleScript]]],
-    choice(name: 'deploy_action', choices: ['deploy', 'build_only', 'docker_push', 'k8s_deploy', 'rollback'], description: '默认主机部署，必须勾选目标服务器；仅验证构建时选择 build_only'),
+    choice(name: 'deploy_action', choices: ['deploy', 'build_only', 'docker_push', 'docker_deploy', 'k8s_deploy', 'rollback'], description: '默认主机部署，必须勾选目标服务器；仅验证构建时选择 build_only'),
     [$class: 'CascadeChoiceParameter', name: 'deploy_remotes', choiceType: 'PT_CHECKBOX', referencedParameters: 'deploy_action', description: '勾选带 deploy-app 标签的在线节点；仅 deploy 动作生效，不默认勾选', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: false, script: targetScript]]],
     choice(name: 'rollback_on_failure', choices: ['continue', 'abort', 'rollback'], description: '失败处理：continue=失败继续（默认），abort=失败中止，rollback=按环境策略尝试回滚并中止；任何失败均使任务最终失败'),
     booleanParam(name: 'fast_mode', defaultValue: true, description: '跳过测试与可选质量检查；staging/prod 禁止'),
@@ -138,7 +138,7 @@ def validateAndResolveServices(Map buildOptions, Map pipelineDefaults, def helpe
     }
 
     if (!(buildOptions.profile ==~ /[A-Za-z0-9_][A-Za-z0-9_.-]*/)) error 'Profile 无效'
-    if (buildOptions.deploy_action in ['docker_push', 'k8s_deploy']) {
+    if (buildOptions.deploy_action in ['docker_push', 'docker_deploy', 'k8s_deploy']) {
         if (!(env.DOCKER_REGISTRY ==~ /[A-Za-z0-9][A-Za-z0-9_.:\/-]*/) || env.DOCKER_REGISTRY.contains('://')) error '必须配置有效的镜像仓库'
     }
     if (buildOptions.run_sonar && !(buildOptions.project_key ==~ /[A-Za-z0-9_.:-]+/)) error '启用 SonarQube 时必须配置项目标识'
@@ -601,7 +601,7 @@ PY
         }
         stage('构建 Docker 镜像并推送') {
             when {
-                expression { buildOptions.deploy_action == 'docker_push' || buildOptions.deploy_action == 'k8s_deploy' }
+                expression { buildOptions.deploy_action == 'docker_push' || buildOptions.deploy_action == 'docker_deploy' || buildOptions.deploy_action == 'k8s_deploy' }
             }
             steps {
                 script {
@@ -643,6 +643,53 @@ set -euo pipefail
                 }
             }
         }
+        stage('Docker 主机部署') {
+            when {
+                expression { buildOptions.deploy_action == 'docker_deploy' }
+            }
+            steps {
+                withBuildWorkspace {
+                    script {
+                        if (!buildOptions.docker_registry?.trim()) error 'docker_deploy 必须配置 docker_registry'
+                        if (!fileExists('container.sh')) error '缺少容器发布入口 container.sh'
+                        if (!fileExists('docker/docker-compose.yml')) error '缺少 docker/docker-compose.yml'
+                        def targets = buildOptions.deploy_remotes.tokenize(',').collect { it.trim() }.findAll { it }
+                        if (!targets) error 'docker_deploy 必须勾选目标服务器'
+                        def transferName = "docker-deploy-${env.BUILD_NUMBER}"
+                        stash name: transferName, includes: "container.sh,docker/**", useDefaultExcludes: false
+                        def failedTargets = []
+                        for (target in targets) {
+                            try {
+                                if (!nodesByLabel(label: 'deploy-app', offline: false).contains(target)) error "部署节点已离线或标签无效: ${target}"
+                                echo "通过 Jenkins 节点通道发布 Docker 容器: ${target}"
+                                node(target) {
+                                    ws("${pwd()}@docker-deploy-${env.BUILD_NUMBER}") {
+                                        try {
+                                            unstash transferName
+                                            withEnv(["DOCKER_REGISTRY=${buildOptions.docker_registry}", "IMAGE_TAG=${env.IMAGE_TAG}", "SPRING_PROFILES_ACTIVE=${buildOptions.profile ?: 'docker'}"]) {
+                                                sh """#!/usr/bin/env bash
+set -euo pipefail
+docker compose -f docker/docker-compose.yml pull
+bash container.sh compose --dir docker up --wait 120
+"""
+                                            }
+                                        } finally {
+                                            deleteDir()
+                                        }
+                                    }
+                                }
+                            } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException interrupted) {
+                                throw interrupted
+                            } catch (Exception failure) {
+                                failedTargets.add(target)
+                                echo "节点 ${target} Docker 部署失败，继续其余节点: ${failure.message}"
+                            }
+                        }
+                        if (failedTargets) error "Docker 部署失败节点: ${failedTargets.join(', ')}；其余节点已按策略执行"
+                    }
+                }
+            }
+        }
         stage('K8s (Helm) 回滚') {
             when {
                 expression { buildOptions.deploy_action == 'rollback' }
@@ -656,7 +703,7 @@ set -euo pipefail
         stage('生产发布审批') {
             agent none
             when {
-                expression { (buildOptions.deploy_action == 'deploy' || buildOptions.deploy_action == 'k8s_deploy') && buildOptions.profile == 'prod' }
+                expression { (buildOptions.deploy_action == 'deploy' || buildOptions.deploy_action == 'docker_deploy' || buildOptions.deploy_action == 'k8s_deploy') && buildOptions.profile == 'prod' }
             }
             steps {
                 timeout(time: 30, unit: 'MINUTES') {

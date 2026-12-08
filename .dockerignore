@@ -1,0 +1,13 @@
+# 构建上下文排除：target/ 由 Dockerfile 构建阶段在容器内生成，
+# 避免 Jenkins workspace 的构建产物进入 build context（体积可达数 GB）。
+target/
+.git/
+logs/
+data/
+downloads/
+output/
+.tools/
+.cache/
+node_modules/
+.DS_Store
+*.log

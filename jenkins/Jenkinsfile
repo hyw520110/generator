@@ -546,6 +546,7 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
                     if (!fileExists('docker_deploy.sh')) error '缺少容器发布入口 docker_deploy.sh'
                     def selectedRows = helpers.parseDeployableRows(readFile('.jenkins-selected-services.tsv'))
                     for (row in selectedRows) {
+                        if (row.serviceName.contains('cmd')) { echo ">> 跳过非 Web 服务: ${row.serviceName}"; continue }
                         def image = "${env.DOCKER_REGISTRY}/${row.serviceName}:${env.IMAGE_TAG}"
                         echo ">> 单容器部署: ${image}"
                         sh """#!/usr/bin/env bash

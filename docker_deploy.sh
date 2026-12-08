@@ -163,7 +163,7 @@ fi
 [[ -z "$JVM" ]] || RUN+=(-e "JAVA_TOOL_OPTIONS=$JVM")
 [[ -z "$PROFILE" ]] || RUN+=(-e "SPRING_PROFILES_ACTIVE=$PROFILE")
 RUN+=("$IMAGE")
-[[ -n "$COMMAND" ]] || COMMAND="java -jar lib/$(ls lib/*.jar 2>/dev/null | head -1 | xargs basename 2>/dev/null || echo app.jar)"
+[[ -z "$COMMAND" ]] && COMMAND="bash bin/start.sh -c"
 [[ -n "$COMMAND" ]] && RUN+=("sh" "-c" "$COMMAND")
 if "${RUN[@]}"; then
     if [[ -n "$SOURCE_DIR" && -d "$SOURCE_DIR" ]]; then

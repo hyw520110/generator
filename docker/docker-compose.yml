@@ -1,4 +1,4 @@
-# Java 服务 Compose 编排 — 镜像引用由 CI 环境变量渲染
+# generator Compose 编排 — 镜像引用由 CI 环境变量渲染
 #
 #   DOCKER_REGISTRY          镜像仓库（如 harbor.example.com/ops），必填
 #   IMAGE_TAG                镜像标签（Jenkins 注入：分支-提交-构建号），必填
@@ -14,7 +14,7 @@ services:
     image: ${DOCKER_REGISTRY}:${IMAGE_TAG}
     container_name: generator-app
     ports:
-      - "8081:8081"
+      - "8082:8082"
     environment:
       - SPRING_PROFILES_ACTIVE=${SPRING_PROFILES_ACTIVE:-docker}
       - JAVA_OPTS=-Xmx512m -Xms256m
@@ -27,7 +27,7 @@ services:
       - ../output:/app/output
       - ../logs:/app/logs
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8081/v1/gen/health"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8082/v1/gen/health"]
       interval: 30s
       timeout: 10s
       retries: 3

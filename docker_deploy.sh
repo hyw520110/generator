@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 单容器及 Compose 发布入口；Java 主机部署使用同目录 deploy.sh。
+# 单容器及 Compose 发布入口，可独立复制到项目或服务器。
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MODE="${1:-help}"; [[ $# -eq 0 ]] || shift

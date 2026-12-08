@@ -628,17 +628,26 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
 
                         sh """#!/usr/bin/env bash
 set -euo pipefail
-                            docker build \\
-                                -f ${helpers.shellQuote(env.DOCKERFILE_PATH)} \\
-                                --build-arg MODULE=${helpers.shellQuote(row.modulePath)} \\
-                                -t ${helpers.shellQuote(fullImageName)} .
-                        """
+# 查找 module target 下的 tar.gz 制品（package.sh 产出，主机部署与 Docker 复用）
+JAR_SOURCE=""
+for f in ${row.modulePath}/target/*-bin.tar.gz; do
+    [ -f "$f" ] && JAR_SOURCE="$f" && break
+done
+if [ -z "$JAR_SOURCE" ]; then
+    echo "未找到 ${row.modulePath}/target/*-bin.tar.gz，请先执行 package.sh 构建" >&2
+    exit 1
+fi
+echo "制品: $JAR_SOURCE"
+docker build \\
+    -f ${helpers.shellQuote(env.DOCKERFILE_PATH)} \\
+    --build-arg MODULE=${helpers.shellQuote(row.modulePath)} \\
+    --build-arg JAR_SOURCE=${helpers.shellQuote(JAR_SOURCE)} \\
+    --build-arg JAR_NAME=${helpers.shellQuote(row.serviceName)} \\
+    -t ${helpers.shellQuote(fullImageName)} .
+"""
 
                         echo ">> 正在推送镜像至仓库..."
                         sh "docker push ${helpers.shellQuote(fullImageName)}"
-                        // 可选：同时打上 latest 标签
-                        // sh "docker tag ${fullImageName} ${env.DOCKER_REGISTRY}/${moduleName}:latest"
-                        // sh "docker push ${env.DOCKER_REGISTRY}/${moduleName}:latest"
                     }
                 }
             }
@@ -651,12 +660,12 @@ set -euo pipefail
                 withBuildWorkspace {
                     script {
                         if (!buildOptions.docker_registry?.trim()) error 'docker_deploy 必须配置 docker_registry'
-                        if (!fileExists('container.sh')) error '缺少容器发布入口 container.sh'
+                        if (!fileExists('docker_deploy.sh')) error '缺少容器发布入口 docker_deploy.sh'
                         if (!fileExists('docker/docker-compose.yml')) error '缺少 docker/docker-compose.yml'
                         def targets = buildOptions.deploy_remotes.tokenize(',').collect { it.trim() }.findAll { it }
                         if (!targets) error 'docker_deploy 必须勾选目标服务器'
                         def transferName = "docker-deploy-${env.BUILD_NUMBER}"
-                        stash name: transferName, includes: "container.sh,docker/**", useDefaultExcludes: false
+                        stash name: transferName, includes: "docker_deploy.sh,docker/**", useDefaultExcludes: false
                         def failedTargets = []
                         for (target in targets) {
                             try {
@@ -670,7 +679,7 @@ set -euo pipefail
                                                 sh """#!/usr/bin/env bash
 set -euo pipefail
 docker compose -f docker/docker-compose.yml pull
-bash container.sh compose --dir docker up --wait 120
+bash docker_deploy.sh compose --dir docker up --wait 120
 """
                                             }
                                         } finally {

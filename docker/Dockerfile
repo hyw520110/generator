@@ -1,48 +1,40 @@
-# 通用 Java 服务镜像 — 多模块 Maven 项目
+# generator 服务镜像 — 分层构建，复用 package.sh 产物
+#
+# Jenkins 先由 package.sh 构建 jar（产出 web/target/generator-web-*-bin.tar.gz），
+# Dockerfile 直接 COPY tar.gz 解压 bin 布局（lib/ + conf/），用 java -jar 启动。
+# 主机部署（deploy.sh）与 Docker 部署共用同一份 .tar.gz 制品与 bin 布局。
 #
 # 用法:
-#   docker build -f docker/Dockerfile --build-arg MODULE=web -t app:tag .
+#   docker build -f docker/Dockerfile \
+#       --build-arg MODULE=web \
+#       --build-arg JAR_SOURCE=web/target/generator-web-1.0.1-SNAPSHOT-bin.tar.gz \
+#       --build-arg JAR_NAME=generator-web \
+#       -t generator:tag .
 #
-# MODULE: 可部署模块相对路径（对应 package.sh --list-modules --format=tsv 的模块路径列）
-# 构建上下文需包含 pom.xml 与各模块源码；target/ 由构建阶段在容器内生成。
+# 说明: package.sh 产出的主 jar 为 Spring Boot repackage 后的 fat jar
+#       （内嵌依赖），java -jar 直接启动，与主机部署 start.sh 一致。
 
+ARG JRE_IMAGE=eclipse-temurin:21-jre-alpine
 ARG MODULE=web
+ARG JAR_SOURCE=web/target/generator-web-1.0.1-SNAPSHOT-bin.tar.gz
+ARG JAR_NAME=generator-web
+ARG SERVICE_PORT=8082
+ARG HEALTH_PATH=/v1/gen/health
 
-# ---- 构建阶段 ----
-FROM maven:3.8.6-openjdk-17 AS builder
-ARG MODULE
-WORKDIR /build
-
-# 先复制全部 POM 利用层缓存（依赖下载与源码解耦）
-COPY pom.xml .
-COPY core/pom.xml ./core/
-COPY web/pom.xml ./web/
-COPY cmd/pom.xml ./cmd/
-RUN mvn dependency:go-offline -B -ntp || true
-
-COPY . .
-# 只构建目标模块及其依赖（-am 保证公共库先装进容器本地仓库）
-RUN mvn package -pl ${MODULE} -am -DskipTests -B -ntp
-
-# ---- 运行阶段 ----
-FROM eclipse-temurin:17-jre
-ARG MODULE
+FROM ${JRE_IMAGE}
+ARG MODULE JAR_SOURCE JAR_NAME SERVICE_PORT HEALTH_PATH
 WORKDIR /app
 
-# curl 供 HEALTHCHECK 使用
-RUN apt-get update && apt-get install -y curl \
-    && rm -rf /var/lib/apt/lists/*
+# 复用 package.sh 产出的 tar.gz 制品，解压 bin 布局（lib/ + conf/）
+COPY ${JAR_SOURCE} /tmp/app.tar.gz
+RUN tar -xzf /tmp/app.tar.gz -C /app --strip-components=1 && \
+    rm -f /tmp/app.tar.gz
 
-# Spring Boot repackage 后的可执行 jar（.original / sources / test jar 均不匹配 *.jar）
-COPY --from=builder /build/${MODULE}/target/*.jar /app/app.jar
+# java -jar 启动 fat jar（与主机部署 start.sh 一致）
+ENV JAR_NAME=${JAR_NAME}
+ENTRYPOINT ["sh", "-c", "exec java -jar lib/$JAR_NAME.jar"]
 
-# 非 root 运行
-RUN groupadd -r app && useradd -r -g app app && chown -R app:app /app
-USER app
-
-EXPOSE 8080
+EXPOSE ${SERVICE_PORT}
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD curl -fsS http://localhost:8080/actuator/health || exit 1
-
-ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+    CMD wget -q -O /dev/null http://localhost:${SERVICE_PORT}${HEALTH_PATH} || exit 1

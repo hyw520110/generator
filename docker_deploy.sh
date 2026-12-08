@@ -144,7 +144,7 @@ if [[ -n "${REGISTRY_USER:-}" || -n "${REGISTRY_PASSWORD:-}" ]]; then
     if [[ "$IMAGE" != */* || ( "$registry" != *.* && "$registry" != *:* && "$registry" != localhost ) ]]; then registry=docker.io; fi
     printf '%s' "$REGISTRY_PASSWORD" | docker login --username "$REGISTRY_USER" --password-stdin "$registry"
 fi
-docker pull "$IMAGE"
+docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
 if docker container inspect "$NAME" >/dev/null 2>&1; then
     OLD_RUNNING=$(docker inspect --format '{{.State.Running}}' "$NAME")
     OLD_NAME="$NAME.previous-$(date +%Y%m%d%H%M%S)-$$"

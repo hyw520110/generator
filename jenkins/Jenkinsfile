@@ -96,10 +96,7 @@ def validateAndResolveServices(Map buildOptions, Map pipelineDefaults, def helpe
     }
     if (buildOptions.deploy_action == 'deploy_host') {
         def requestedTargets = buildOptions.deploy_remotes?.tokenize(',')?.collect { it.trim() }?.findAll { it } ?: []
-        if (!requestedTargets) requestedTargets = ['localhost']
         if (requestedTargets.any { !(it ==~ /[A-Za-z0-9_.@#-]+/) }) error '部署目标标识无效'
-        def knownTargets = nodesByLabel(label: 'deploy-app', offline: false)
-        if (requestedTargets.any { !knownTargets.contains(it) && it != 'localhost' }) error '部署目标已离线或不再带有 deploy-app 标签，请刷新参数页'
     }
     if (buildOptions.deploy_action == 'k8s_deploy') {
         if (!(buildOptions.profile ==~ /[a-z0-9]([-a-z0-9]*[a-z0-9])?/) || buildOptions.profile.size() > 63) error 'K8s namespace 无效'
@@ -236,39 +233,62 @@ python3 "$JENKINS_HELPER_DIR/ci/archive_services.py" --workspace "$WORKSPACE" --
     }
     def failFastArg = abortOnFailure ? '--fail-fast' : ''
     echo "部署失败策略: ${abortOnFailure ? '失败中止' : '失败继续，最后汇总失败'}"
-    for (target in targets) {
+    def checkRollingHealth = {
+        if (buildOptions.rolling_host_deploy && buildOptions.rolling_gateway_port?.trim()) {
+            def port = buildOptions.rolling_gateway_port.trim()
+            if (!(port ==~ /[0-9]+/) || port.toInteger() < 1 || port.toInteger() > 65535) error '滚动发布健康检查端口无效'
+            def path = buildOptions.rolling_health_path?.trim() ?: ''
+            if (path) {
+                if (!path.startsWith('/') || path.contains('\n') || path.contains('\r')) error '滚动发布健康检查路径无效'
+                sh "curl -fsS --connect-timeout 5 --max-time 15 --retry 2 ${helpers.shellQuote('http://127.0.0.1:' + port + path)}"
+            } else {
+                sh "timeout 5 bash -c ${helpers.shellQuote('</dev/tcp/127.0.0.1/' + port)}"
+            }
+        }
+    }
+    if (targets.isEmpty()) {
+        // 未指定目标服务器：本机部署，直接在 Jenkins 执行机运行 deploy.sh（不传远程参数）
+        echo ">> 未指定部署目标，按本机部署处理"
         try {
-            if (!jenkins.model.Jenkins.get().getNode(target)?.toComputer()?.online) error "部署节点已离线: ${target}"
-            echo "通过 Jenkins 节点通道发布: ${target}；逐台执行部署"
-            node(target) {
-                ws("${pwd()}@deploy-${env.BUILD_NUMBER}") {
-                    try {
-                        unstash transferName
-                        withEnv(deployEnvironment + ["WORKSPACE=${pwd()}"]) {
-                            sh """#!/usr/bin/env bash
-    set -euo pipefail
-    bash ./deploy.sh --skip-build --src-dir "\$WORKSPACE/.ci-artifacts/\$BUILD_NUMBER" ${failFastArg}
-    """
-                            if (buildOptions.rolling_host_deploy && buildOptions.rolling_gateway_port?.trim()) {
-                                def port = buildOptions.rolling_gateway_port.trim()
-                                if (!(port ==~ /[0-9]+/) || port.toInteger() < 1 || port.toInteger() > 65535) error '滚动发布健康检查端口无效'
-                                def path = buildOptions.rolling_health_path?.trim() ?: ''
-                                if (path) {
-                                    if (!path.startsWith('/') || path.contains('\n') || path.contains('\r')) error '滚动发布健康检查路径无效'
-                                    sh "curl -fsS --connect-timeout 5 --max-time 15 --retry 2 ${helpers.shellQuote('http://127.0.0.1:' + port + path)}"
-                                } else {
-                                    sh "timeout 5 bash -c ${helpers.shellQuote('</dev/tcp/127.0.0.1/' + port)}"
-                                }
-                            }
-                        }
-                    } finally { deleteDir() }
-                }
+            withEnv(deployEnvironment + ["WORKSPACE=${pwd()}"]) {
+                sh """#!/usr/bin/env bash
+set -euo pipefail
+bash ./deploy.sh --skip-build --src-dir "\$WORKSPACE/.ci-artifacts/\$BUILD_NUMBER" ${failFastArg}
+"""
+                checkRollingHealth()
             }
         } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException interrupted) { throw interrupted }
         catch (Exception failure) {
             if (abortOnFailure) throw failure
-            failedTargets.add(target)
-            echo "节点 ${target} 部署失败，继续其余节点: ${failure.message}"
+            failedTargets.add('localhost')
+            echo "本机部署失败: ${failure.message}"
+        }
+    } else {
+        for (target in targets) {
+            try {
+                // 只校验节点存在；在线状态与 deploy-app 标签不参与部署判断
+                if (jenkins.model.Jenkins.get().getNode(target) == null) error "部署节点不存在: ${target}"
+                echo "通过 Jenkins 节点通道发布: ${target}；逐台执行部署"
+                node(target) {
+                    ws("${pwd()}@deploy-${env.BUILD_NUMBER}") {
+                        try {
+                            unstash transferName
+                            withEnv(deployEnvironment + ["WORKSPACE=${pwd()}"]) {
+                                sh """#!/usr/bin/env bash
+set -euo pipefail
+bash ./deploy.sh --skip-build --src-dir "\$WORKSPACE/.ci-artifacts/\$BUILD_NUMBER" ${failFastArg}
+"""
+                                checkRollingHealth()
+                            }
+                        } finally { deleteDir() }
+                    }
+                }
+            } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException interrupted) { throw interrupted }
+            catch (Exception failure) {
+                if (abortOnFailure) throw failure
+                failedTargets.add(target)
+                echo "节点 ${target} 部署失败，继续其余节点: ${failure.message}"
+            }
         }
     }
     if (failedTargets) error "部署失败节点: ${failedTargets.join(', ')}；其余节点已按策略执行"
@@ -585,7 +605,7 @@ bash docker_deploy.sh run --image eclipse-temurin:21-jre-alpine --name ${svc} --
                         def failedTargets = []
                         for (target in targets) {
                             try {
-                                if (!jenkins.model.Jenkins.get().getNode(target)?.toComputer()?.online) error "部署节点已离线: ${target}"
+                                if (jenkins.model.Jenkins.get().getNode(target) == null) error "部署节点不存在: ${target}"
                                 node(target) {
                                     ws("${pwd()}@docker-compose-${env.BUILD_NUMBER}") {
                                         try {

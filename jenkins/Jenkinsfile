@@ -504,40 +504,24 @@ PY
                 archiveArtifacts artifacts: '**/target/*.jar,**/target/*-bin.tar.gz', excludes: '**/*-sources.jar,**/*-javadoc.jar,**/*-tests.jar', fingerprint: true, allowEmptyArchive: false
             }
         }
-        stage('构建 Docker 镜像并推送') {
+                stage('准备部署制品') {
             when {
                 expression { buildOptions.deploy_action in ['docker_run', 'docker_compose', 'docker_push', 'k8s_deploy'] }
             }
             steps {
                 script {
-                    echo "开始 Docker 镜像构建流程..."
+                    echo "准备部署制品..."
                     if (!env.TARGET_MODULES) { error "未选择任何需要构建的模块" }
-                    if (env.DOCKER_CREDENTIALS_ID?.trim()) {
-                        withCredentials([usernamePassword(credentialsId: env.DOCKER_CREDENTIALS_ID, passwordVariable: 'HARBOR_PASSWORD', usernameVariable: 'HARBOR_USER')]) {
-                            sh '''#!/usr/bin/env bash
-set +x
-set -euo pipefail
-printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin "${DOCKER_REGISTRY%%/*}"
-'''
-                        }
-                    }
+                    // 解压 tar.gz 到临时目录供 docker cp 使用
                     def selectedRows = helpers.parseDeployableRows(readFile('.jenkins-selected-services.tsv'))
                     for (row in selectedRows) {
-                        def fullImageName = "${env.DOCKER_REGISTRY}/${row.serviceName}:${env.IMAGE_TAG}"
-                        echo ">> 正在为 [${row.serviceName}] 构建镜像: ${fullImageName}"
-                        def jarSource = sh(returnStdout: true, script: "find ${row.modulePath}/target -name '*-bin.tar.gz' -type f | head -1").trim()
-                        if (!jarSource) error "未找到 ${row.modulePath}/target/*-bin.tar.gz，请先执行 package.sh 构建"
-                        echo "制品: ${jarSource}"
-                        sh "bash docker/docker_commit_build.sh ${helpers.shellQuote(jarSource)} ${helpers.shellQuote(fullImageName)} ${helpers.shellQuote(row.serviceName)} 8082"
-                        if (buildOptions.deploy_action in ['docker_push', 'k8s_deploy']) {
-                            echo ">> 正在推送镜像至仓库..."
-                            sh "docker push ${helpers.shellQuote(fullImageName)}"
-                        } else {
-                            echo ">> docker_run/docker_compose 模式跳过推送，镜像已在本地构建"
-                        }
+                        def tarPath = sh(script: "find ./${row.modulePath.removePrefix('./')}/target -name '*-bin.tar.gz' -type f | head -1", returnStdout: true).trim()
+                        if (!tarPath) { error "未找到 ${row.serviceName} 的 tar.gz 制品" }
+                        def extractDir = "target/extracted-${row.serviceName}"
+                        sh "rm -rf ${extractDir} && mkdir -p ${extractDir} && tar xzf ${tarPath} -C ${extractDir} --strip-components=1"
+                        env."EXTRACT_DIR_${row.serviceName}" = extractDir
+                        echo ">> 解压完成: ${row.serviceName} -> ${extractDir}"
                     }
-                    // 清理旧镜像释放磁盘空间
-                    sh "docker image prune -f 2>/dev/null || true"
                 }
             }
         }
@@ -548,11 +532,11 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
                     if (!fileExists('docker_deploy.sh')) error '缺少容器发布入口 docker_deploy.sh'
                     def selectedRows = helpers.parseDeployableRows(readFile('.jenkins-selected-services.tsv'))
                     for (row in selectedRows) {
-                        def image = "${env.DOCKER_REGISTRY}/${row.serviceName}:${env.IMAGE_TAG}"
-                        echo ">> 单容器部署: ${image}"
+                        def extractDir = env."EXTRACT_DIR_${row.serviceName}"
+                        echo ">> 单容器部署: ${row.serviceName} (基础镜像 + source-dir)"
                         sh """#!/usr/bin/env bash
 set -euo pipefail
-bash docker_deploy.sh run --image "${image}" --name ${row.serviceName} --port 8082:8082 --profile "${buildOptions.profile ?: 'docker'}" --health-url "http://127.0.0.1:8082/v1/gen/health" --wait 120
+bash docker_deploy.sh run --image eclipse-temurin:21-jre-alpine --name ${row.serviceName} --port 8082:8082 --profile "${buildOptions.profile ?: 'docker'}" --source-dir "${extractDir}" --health-url "http://127.0.0.1:8082/v1/gen/health" --wait 120
 """
                     }
                 }

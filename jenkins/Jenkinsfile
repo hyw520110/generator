@@ -43,7 +43,7 @@ def configureBuildParameters(Map defaults, List moduleChoices = []) {
     [$class: 'ChoiceParameter', name: 'modules', choiceType: 'PT_CHECKBOX', filterable: true, filterLength: 1, description: '不勾选时由 package.sh 自动检测变更；勾选时构建指定模块及依赖。清单在检出后刷新', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: true, script: moduleScript]]],
     choice(name: 'deploy_action', choices: ['deploy_host', 'build_only', 'docker_run', 'docker_compose', 'docker_push', 'k8s_deploy'], description: 'deploy_host=主机部署(SSH)；docker_run=单容器；docker_compose=Compose；docker_push=仅构建推送；k8s_deploy=K8s；build_only=仅构建'),
     [$class: 'CascadeChoiceParameter', name: 'deploy_remotes', choiceType: 'PT_CHECKBOX', referencedParameters: 'deploy_action', description: '勾选带 deploy-app 标签的在线节点；仅 deploy_host 动作生效，不默认勾选', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: false, script: targetScript]]],
-    choice(name: 'rollback_on_failure', choices: ['continue', 'abort', 'rollback'], description: '失败处理：continue=失败继续（默认），abort=失败中止，rollback=按环境策略尝试回滚并中止；任何失败均使任务最终失败'),
+    choice(name: 'on_failure', choices: ['continue', 'abort', 'rollback'], description: '失败处理：continue=失败继续（默认），abort=失败中止，rollback=按环境策略尝试回滚并中止；任何失败均使任务最终失败'),
     booleanParam(name: 'fast_mode', defaultValue: true, description: '跳过测试与可选质量检查；staging/prod 禁止'),
     booleanParam(name: 'run_sonar', defaultValue: false, description: '执行 SonarQube 及质量门禁'),
     booleanParam(name: 'run_sql_review', defaultValue: false, description: '执行轻量 SQL 规则检查'),
@@ -53,7 +53,7 @@ def configureBuildParameters(Map defaults, List moduleChoices = []) {
     ]
 }
 
-def visibleParameterNames = ["branch","profile","builder","modules","deploy_action","deploy_remotes","rollback_on_failure","fast_mode","run_sonar","run_sql_review","auto_build_enabled","feishu_notify_policy","docker_registry"]
+def visibleParameterNames = ["branch","profile","builder","modules","deploy_action","deploy_remotes","on_failure","fast_mode","run_sonar","run_sql_review","auto_build_enabled","feishu_notify_policy","docker_registry"]
 def buildOptions = [
     source_directory: pipelineDefaults.sourceDirectory ?: '', git_url: '', git_credentials_id: '',
     jenkins_dir: 'jenkins', builder: 'mvnd', build_extra_args: pipelineDefaults.buildArgs ?: '',
@@ -67,12 +67,12 @@ def buildOptions = [
     clean_workspace: false, webhook_credentials_id: 'generic-webhook-token', webhook_ref_regex: '^refs/heads/.*$',
     feishu_webhook_credentials_id: '', feishu_secret_credentials_id: '',
     branch: pipelineDefaults.sourceDirectory ? 'WORKTREE' : '', profile: 'dev', modules: '',
-    deploy_action: 'deploy_host', deploy_remotes: '', rollback_on_failure: 'continue', fast_mode: false,
+    deploy_action: 'deploy_host', deploy_remotes: '', on_failure: 'continue', fast_mode: false,
     run_sonar: false, run_sql_review: false, auto_build_enabled: false, feishu_notify_policy: 'failure_only'
 ] + (pipelineDefaults.settings ?: [:])
 buildOptions += params.findAll { key, value -> visibleParameterNames.contains(key) }
 if (!(buildOptions.builder in ['mvnd', 'mvn'])) error '构建工具必须为 mvnd 或 mvn'
-def failurePolicy = buildOptions.rollback_on_failure
+def failurePolicy = buildOptions.on_failure
 if (failurePolicy instanceof Boolean) failurePolicy = failurePolicy ? 'rollback' : 'continue'
 if (!(failurePolicy in ['continue', 'abort', 'rollback'])) error '失败处理必须为 continue、abort 或 rollback'
 buildOptions.deploy_failure_policy = failurePolicy == 'continue' ? 'continue' : 'abort'

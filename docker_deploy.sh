@@ -81,10 +81,12 @@ wait_container() {
     local container="$1" deadline="${HEALTH_DEADLINE:-$((SECONDS + WAIT_SECONDS))}" state stable=0
     while (( SECONDS < deadline )); do
         state=$(docker inspect --format '{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container" 2>/dev/null || true)
-        if [[ "$state" == 'true healthy' || "$state" == 'true none' ]]; then
+        if [[ "$state" == true* ]]; then
             if [[ -z "$HEALTH_URL" ]]; then
-                stable=$((stable + 1))
-                if [[ "$state" == 'true healthy' ]] || (( stable >= 2 || WAIT_SECONDS == 1 )); then return 0; fi
+                if [[ "$state" == 'true healthy' || "$state" == 'true none' ]]; then
+                    stable=$((stable + 1))
+                    if (( stable >= 2 || WAIT_SECONDS == 1 )); then return 0; fi
+                fi
                 sleep 1; continue
             fi
             local remaining=$((deadline - SECONDS)) request_timeout

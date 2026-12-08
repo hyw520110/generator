@@ -1,7 +1,7 @@
-# generator 服务镜像 — 分层构建，复用 package.sh 产物
+# generator 服务镜像 — 多阶段构建，tar.gz 不残留镜像
 #
 # Jenkins 先由 package.sh 构建 jar（产出 *-bin.tar.gz），
-# Dockerfile 直接 COPY tar.gz 解压 lib/ 布局，用 java -jar 启动。
+# Dockerfile 用多阶段构建：阶段1 解压 tar.gz，阶段2 只取 lib/ 内容。
 # 主机部署（deploy.sh）与 Docker 部署共用同一份 .tar.gz 制品与 lib 布局。
 #
 # 说明: package.sh 产出的主 jar 为 thin jar（依赖分离在 lib/），
@@ -14,14 +14,17 @@ ARG JAR_NAME=generator-web
 ARG SERVICE_PORT=8082
 ARG HEALTH_PATH=/v1/gen/health
 
-FROM ${JRE_IMAGE}
-ARG MODULE JAR_SOURCE JAR_NAME SERVICE_PORT HEALTH_PATH
-WORKDIR /app
+# 阶段1：解压 tar.gz，将 lib/ 等内容平铺到 /tmp/app/
+FROM ${JRE_IMAGE} AS extractor
+ARG JAR_SOURCE
+ADD ${JAR_SOURCE} /tmp/extracted
+RUN mkdir -p /tmp/app && mv /tmp/extracted/*/* /tmp/app/ && rm -rf /tmp/extracted
 
-# 解压 tar.gz 制品（lib/ 布局），单层完成避免 tar.gz 残留
-COPY ${JAR_SOURCE} /tmp/app.tar.gz
-RUN tar -xzf /tmp/app.tar.gz -C /app --strip-components=1 && \
-    rm -f /tmp/app.tar.gz
+# 阶段2：运行时镜像，只拷入解压后的内容（tar.gz 不进入最终镜像）
+FROM ${JRE_IMAGE}
+ARG MODULE JAR_NAME SERVICE_PORT HEALTH_PATH
+WORKDIR /app
+COPY --from=extractor /tmp/app/ /app/
 
 # thin jar 启动：MANIFEST.MF Class-Path 自动加载 lib/ 依赖
 ENV JAR_NAME=${JAR_NAME}

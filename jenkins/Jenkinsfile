@@ -142,6 +142,20 @@ def validateAndResolveServices(Map buildOptions, Map pipelineDefaults, def helpe
     def requestedModules = buildOptions.modules?.toString()?.split(',')?.collect { it.trim() }?.findAll { it && it != 'ALL' } ?: []
     env.TARGET_MODULES = selectedRows ? selectedRows.collect { it.modulePath }.join(',') : (requestedModules ? requestedModules.collect { it.contains('|') ? it.split(/\|/, 2)[1] : it }.join(',') : '')
     env.TARGET_SERVICES = selectedRows.collect { it.serviceName }.join(',')
+
+    // 变更检测：用户未选模块时，只部署变更服务（复用 package.sh --list-changed）
+    if (!requestedModules && deployableRows) {
+        def changedResult = sh(returnStatus: true, script: 'bash ./package.sh --list-changed > .jenkins-changed-services.tsv 2>/dev/null || true')
+        def changedContent = fileExists('.jenkins-changed-services.tsv') ? readFile('.jenkins-changed-services.tsv').trim() : ''
+        if (changedContent) {
+            def changedRows = helpers.parseDeployableRows(changedContent)
+            writeFile file: '.jenkins-selected-services.tsv', text: helpers.rowsToTsv(changedRows) + '\n'
+            env.TARGET_SERVICES = changedRows.collect { it.serviceName }.join(',')
+            echo ">> 检测到变更服务: ${env.TARGET_SERVICES}"
+        }
+        sh 'rm -f .jenkins-changed-services.tsv 2>/dev/null || true'
+    }
+
     writeFile file: '.jenkins-helm-completed.tsv', text: ''
 
     echo "目标服务: ${env.TARGET_SERVICES}"
@@ -504,26 +518,7 @@ PY
                 archiveArtifacts artifacts: '**/target/*.jar,**/target/*-bin.tar.gz', excludes: '**/*-sources.jar,**/*-javadoc.jar,**/*-tests.jar', fingerprint: true, allowEmptyArchive: false
             }
         }
-                stage('检测变更服务') {
-            when {
-                expression { buildOptions.deploy_action in ['docker_run', 'docker_compose', 'docker_push', 'k8s_deploy'] && !(env.TARGET_MODULES?.trim()) }
-            }
-            steps {
-                script {
-                    sh 'bash ./package.sh --list-changed > .jenkins-changed-services.tsv 2>/dev/null || true'
-                    def changedContent = fileExists('.jenkins-changed-services.tsv') ? readFile('.jenkins-changed-services.tsv').trim() : ''
-                    if (changedContent) {
-                        def changedRows = helpers.parseDeployableRows(changedContent)
-                        writeFile file: '.jenkins-deploy-services.tsv', text: helpers.rowsToTsv(changedRows) + '\n'
-                        echo ">> 检测到变更服务: ${changedRows.collect { it.serviceName }.join(', ')}"
-                    } else {
-                        writeFile file: '.jenkins-deploy-services.tsv', text: readFile('.jenkins-selected-services.tsv')
-                        echo '>> 无变更检测结果，回退全量部署'
-                    }
-                }
-            }
-        }
-        stage('准备部署制品') {
+                stage('准备部署制品') {
             when {
                 expression { buildOptions.deploy_action in ['docker_run', 'docker_compose', 'docker_push', 'k8s_deploy'] }
             }
@@ -532,8 +527,7 @@ PY
                     echo "准备部署制品..."
                     if (!env.TARGET_MODULES) { error "未选择任何需要构建的模块" }
                     // 解压 tar.gz 到临时目录供 docker cp 使用
-                    def deployTsv = fileExists('.jenkins-deploy-services.tsv') ? '.jenkins-deploy-services.tsv' : '.jenkins-selected-services.tsv'
-                    def deployRows = helpers.parseDeployableRows(readFile(deployTsv))
+                    def deployRows = helpers.parseDeployableRows(readFile('.jenkins-selected-services.tsv'))
                     for (row in deployRows) {
                         def tarPath = sh(script: "find ./${row.modulePath.startsWith('./') ? row.modulePath.substring(2) : row.modulePath}/target -name '*-bin.tar.gz' -type f | head -1", returnStdout: true).trim()
                         if (!tarPath) { error "未找到 ${row.serviceName} 的 tar.gz 制品" }
@@ -550,8 +544,7 @@ PY
             steps {
                 script {
                     if (!fileExists('docker_deploy.sh')) error '缺少容器发布入口 docker_deploy.sh'
-                    def deployTsv = fileExists('.jenkins-deploy-services.tsv') ? '.jenkins-deploy-services.tsv' : '.jenkins-selected-services.tsv'
-                    def deployRows = helpers.parseDeployableRows(readFile(deployTsv))
+                    def deployRows = helpers.parseDeployableRows(readFile('.jenkins-selected-services.tsv'))
                     def deployFailed = []
                     for (row in deployRows) {
                         def extractDir = env."EXTRACT_DIR_${row.serviceName}"

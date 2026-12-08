@@ -3,7 +3,7 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MODE="${1:-help}"; [[ $# -eq 0 ]] || shift
-DRY_RUN=false IMAGE="" NAME="" PORT="8080:8080" JVM="" PROFILE="" NETWORK="" SOURCE_DIR="" COMMAND=""
+DRY_RUN=false IMAGE="" NAME="" PORT="8080:8080" JVM="" PROFILE="" NETWORK="" SOURCE_DIR="" COMMAND="" AGENT_DIR=""
 AGENT_NAME="" AGENT_BACKEND="" DIRECTORY="$SCRIPT_DIR" ACTION=up
 AGENT_JAR="${CONTAINER_SKYWALKING_AGENT_JAR:-/opt/skywalking-agent/skywalking-agent.jar}"
 HEALTH_URL="" WAIT_SECONDS=60 PURGE=false ENV_FILE=""
@@ -36,14 +36,14 @@ case "$MODE" in
 esac
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --image|--name|--port|--jvm|--profile|--env-file|--volume|--health-url|--wait|--dir|--agent-jar|--agent-name|--agent-backend|--network|--source-dir|--command)
+        --image|--name|--port|--jvm|--profile|--env-file|--volume|--health-url|--wait|--dir|--agent-jar|--agent-name|--agent-backend|--network|--source-dir|--command|--agent-dir)
             [[ $# -ge 2 && -n "$2" ]] || { error "参数 $1 缺少值"; exit 1; }
             case "$1" in
                 --image) IMAGE="$2" ;; --name) NAME="$2" ;; --port) PORT="$2" ;;
                 --jvm) JVM="$2" ;; --profile) PROFILE="$2" ;; --env-file) ENV_FILE="$2" ;;
                 --volume) VOLUMES+=("$2") ;; --health-url) HEALTH_URL="$2" ;;
                 --wait) WAIT_SECONDS="$2" ;; --dir) DIRECTORY="$2" ;;
-                --agent-jar) AGENT_JAR="$2" ;; --agent-name) AGENT_NAME="$2" ;; --agent-backend) AGENT_BACKEND="$2" ;; --network) NETWORK="$2" ;; --source-dir) SOURCE_DIR="$2" ;; --command) COMMAND="$2" ;;
+                --agent-jar) AGENT_JAR="$2" ;; --agent-name) AGENT_NAME="$2" ;; --agent-backend) AGENT_BACKEND="$2" ;; --network) NETWORK="$2" ;; --source-dir) SOURCE_DIR="$2" ;; --command) COMMAND="$2" ;; --agent-dir) AGENT_DIR="$2" ;;
             esac
             shift 2 ;;
         --dry-run) DRY_RUN=true; shift ;;
@@ -162,6 +162,8 @@ if [[ -n "$AGENT_BACKEND" ]]; then
 fi
 [[ -z "$JVM" ]] || RUN+=(-e "JAVA_TOOL_OPTIONS=$JVM")
 [[ -z "$PROFILE" ]] || RUN+=(-e "SPRING_PROFILES_ACTIVE=$PROFILE")
+[[ -n "$AGENT_DIR" && -d "$AGENT_DIR" ]] && RUN+=(--volume "$AGENT_DIR:/opt/skywalking-agent")
+[[ -n "$AGENT_DIR" && -d "$AGENT_DIR" ]] && COMMAND="$COMMAND -javaagent:/opt/skywalking-agent/skywalking-agent.jar"
 RUN+=("$IMAGE")
 [[ -z "$COMMAND" ]] && COMMAND="bash bin/start.sh -c"
 [[ -n "$COMMAND" ]] && RUN+=("sh" "-c" "$COMMAND")

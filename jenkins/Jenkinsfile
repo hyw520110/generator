@@ -161,7 +161,7 @@ def validateAndResolveServices(Map buildOptions, Map pipelineDefaults, def helpe
     writeFile file: '.jenkins-deployable-services.tsv', text: helpers.rowsToTsv(deployableRows) + '\n'
     writeFile file: '.jenkins-selected-services.tsv', text: helpers.rowsToTsv(selectedRows) + '\n'
     def requestedModules = buildOptions.modules?.toString()?.split(',')?.collect { it.trim() }?.findAll { it && it != 'ALL' } ?: []
-    env.TARGET_MODULES = requestedModules ? (selectedRows ? selectedRows.collect { it.modulePath }.join(',') : requestedModules.collect { it.contains('|') ? it.split(/\|/, 2)[1] : it }.join(',')) : ''
+    env.TARGET_MODULES = selectedRows ? selectedRows.collect { it.modulePath }.join(',') : (requestedModules ? requestedModules.collect { it.contains('|') ? it.split(/\|/, 2)[1] : it }.join(',') : '')
     env.TARGET_SERVICES = selectedRows.collect { it.serviceName }.join(',')
     writeFile file: '.jenkins-helm-completed.tsv', text: ''
 

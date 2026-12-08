@@ -536,10 +536,10 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
                             echo ">> docker_run/docker_compose 模式跳过推送，镜像已在本地构建"
                         }
                     }
+                    // 清理旧镜像释放磁盘空间
+                    sh "docker image prune -f 2>/dev/null || true"
                 }
             }
-            // 清理旧镜像释放磁盘空间
-            sh "docker image prune -f 2>/dev/null || true"
         }
         stage('Docker 单容器部署') {
             when { expression { buildOptions.deploy_action == 'docker_run' } }

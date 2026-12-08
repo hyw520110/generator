@@ -125,12 +125,6 @@ def plan():
             # 活跃 profile 由 Maven 决定；无法完整建模时不跳过构建。
             raise ValueError('profile-specific reactor')
         config = [folder / 'pom.xml' for folder in models]
-        for folder in models:
-            for pattern in ('*.sh', '*.bat', '*.md', 'assembly.xml'):
-                config.extend(folder.glob(pattern))
-        for name in ('.mvn', 'settings.xml', 'package.sh', 'start.sh', 'stop.sh', 'status.sh', 'skywalking-agent.sh', 'scripts/java-app'):
-            path = root / name
-            config.extend(path.rglob('*') if path.is_dir() else [path])
         signature = digest((json.dumps(context) + fingerprint(config)).encode())
         if sys.argv[11] and Path(sys.argv[11]).is_file():
             signature = digest((signature + digest(Path(sys.argv[11]).read_bytes())).encode())
@@ -150,7 +144,7 @@ def plan():
             name = str(folder.relative_to(root))
             ids[tree.findtext('artifactId', folder.name)] = name
             dependencies[name] = {item.text for item in tree.findall('./dependencies/dependency/artifactId')}
-            sources = list((folder / 'src').rglob('*')) + [folder / 'pom.xml']
+            sources = list((folder / 'src/main').rglob('*')) + [folder / 'pom.xml']
             # 包括资源复制插件明确声明的输入，例如 frontend 启停脚本；不把 target 当源输入。
             for resource in tree.findall('.//resource'):
                 value = resource.findtext('directory', '').replace('${project.basedir}', str(folder)).replace('${basedir}', str(folder)).replace('${project.build.directory}', str(folder / 'target'))

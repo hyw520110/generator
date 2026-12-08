@@ -10,7 +10,6 @@
 	</parent>
 	<artifactId>generator-web</artifactId>
 	<name>${project.artifactId}</name>
-	<url>http://www.github.com/hyw520110/generator.git</url>
 	<properties>
 		<main.class>org.hyw.tools.generator.web.WebGenerator</main.class>
 	</properties>

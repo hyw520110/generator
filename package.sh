@@ -225,9 +225,9 @@ warn_metadata_fallback() {
     [ "${METADATA_FALLBACK_NOTIFIED:-false}" = true ] && return 0
     METADATA_FALLBACK_NOTIFIED=true
     if ! command -v python3 >/dev/null 2>&1; then
-        log_warn "未找到 python3，已降级为 Bash 依赖排序与全量构建；如需增量构建与精确排序请安装 Python 3"
+        log_debug "未找到 python3，已降级为 Bash 依赖排序与全量构建"
     elif [ ! -f "$BUILD_METADATA_SCRIPT" ]; then
-        log_warn "未找到构建元数据脚本 ${BUILD_METADATA_SCRIPT}，已降级为 Bash 依赖排序与全量构建"
+        log_debug "未找到构建元数据脚本 ${BUILD_METADATA_SCRIPT}，已降级为 Bash 依赖排序与全量构建"
     fi
 }
 
@@ -253,7 +253,6 @@ trap 'exit 143' TERM
 parse_arguments() {
     local dry_run=false
     local list_modules=false
-    local list_changed=false
     local generate_dep_file=false
     local output_format=""
     local show_help=false
@@ -360,10 +359,6 @@ parse_arguments() {
                 list_modules=true
                 shift
                 ;;
-            --list-changed)
-                list_changed=true
-                shift
-                ;;
             --gen-deps)
                 generate_dep_file=true
                 shift
@@ -400,22 +395,6 @@ parse_arguments() {
     
     if [[ "$list_modules" == true ]]; then
         list_available_modules "$output_format"
-        exit 0
-    fi
-
-    if [[ "$list_changed" == true ]]; then
-        detect_changed_modules
-        if [ "${#DYNAMIC_CHANGED_MODULES[@]}" -gt 0 ]; then
-            # Output changed modules as TSV (reuse collect_deployable_module_rows)
-            collect_deployable_module_rows | while IFS=$'\t' read -r order module_path service_name helm_key startup_timeout; do
-                for changed in "${DYNAMIC_CHANGED_MODULES[@]}"; do
-                    if [ "$module_path" = "$changed" ] || [ "$service_name" = "$changed" ]; then
-                        printf '%s\t%s\t%s\t%s\t%s\n' "$order" "$module_path" "$service_name" "$helm_key" "${startup_timeout:-60}"
-                        break
-                    fi
-                done
-            done
-        fi
         exit 0
     fi
 
@@ -670,7 +649,7 @@ collect_deployable_module_rows_unsorted() {
                 local helm_key
                 helm_key=$(helm_key_for_service "$service_name")
                 order=$((order + 1))
-                printf '%s\t%s\t%s\t%s\t%s\n' "$order" "$full_module_path" "$service_name" "$helm_key" "60"
+                printf '%s\t%s\t%s\t%s\n' "$order" "$full_module_path" "$service_name" "$helm_key"
             fi
         done < "$temp_file"
     done
@@ -850,7 +829,7 @@ sort_deployable_module_rows_bash() {
     local order=0
     for row in "${emitted_rows[@]}"; do
         order=$((order + 1))
-        printf '%s\t%s\t%s\t%s\t%s\n' "$order" "$(row_module_path "$row")" "$(row_service_name "$row")" "${row##*$'\t'}" "60"
+        printf '%s\t%s\t%s\t%s\n' "$order" "$(row_module_path "$row")" "$(row_service_name "$row")" "${row##*$'\t'}"
     done
 }
 
@@ -1391,14 +1370,6 @@ build_maven_command() {
     if [[ "$INSTALL_MODE" == true ]]; then
         maven_args+=("install")
         log_debug "显式指定 --install"
-    elif [ -n "$modules_to_build" ] && build_set_requires_install "$modules_to_build"; then
-        maven_args+=("install")
-        log_debug "构建集合包含公共库模块，改用 install 刷新本地仓库"
-    elif [ -z "$modules_to_build" ] && project_has_common_modules; then
-        # 全量构建（未指定模块/无变更检测的首次）且项目含公共模块：
-        # 必须 install 才能让本地仓库具备公共模块 jar，供 spring-boot:run 等服务进程解析。
-        maven_args+=("install")
-        log_debug "全量构建且项目含公共模块，改用 install 确保本地仓库就绪"
     else
         maven_args+=("package")
     fi
@@ -1542,24 +1513,118 @@ detect_changed_modules() {
     DYNAMIC_CHANGES_DETECTED=true
     DYNAMIC_CHANGED_MODULES=()
     DYNAMIC_CHANGES_RESULT=1
-    # 无 Python 时仍可构建，只禁用增量跳过，避免引入自动安装行为。
-    metadata_available || return 0
-    local plan rest mode module
-    plan=$(python3 -B "$BUILD_METADATA_SCRIPT" plan "$PROJECT_ROOT_DIR" "$HOME" "$MAVEN_PROFILE" "$BUILD_COMMAND" "$BUILD_JAVA_VERSION" "$SKIP_TESTS" "$FLATTEN_SKIP" "$INSTALL_MODE" "$LOCAL_RUN" "$OFFLINE_MODE" "$MAVEN_SETTINGS" "$MAVEN_EXTRA_PROFILES" "$CHANGE_BASE" "$UPDATE_SNAPSHOTS") || return 0
-    BUILD_STATE_FILE="${plan%%$'\n'*}"
-    rest="${plan#*$'\n'}"
-    BUILD_PENDING_SNAPSHOT="${rest%%$'\n'*}"
-    rest="${rest#*$'\n'}"
-    mode="${rest%%$'\n'*}"
-    if [ "$mode" != all ]; then
-        DYNAMIC_CHANGES_RESULT=0
-        if [ "$mode" = changed ]; then
-            while IFS= read -r module; do
-                [ -z "$module" ] || DYNAMIC_CHANGED_MODULES+=("$module")
-            done <<< "${rest#*$'\n'}"
-        fi
-    fi
+    detect_changed_modules_bash
     return 0
+}
+
+# bash 版变更模块检测：基于文件内容 hash（与 python fingerprint 逻辑一致），
+# 依赖传递展开交给 Maven -am 处理。
+detect_changed_modules_bash() {
+    # 从根 pom.xml 提取模块列表（兼容 macOS BSD grep，不用 -P）
+    local module_list
+    module_list=$(sed -n 's/.*<module>\([^<]*\)<\/module>.*/\1/p' "$PROJECT_ROOT_DIR/pom.xml" 2>/dev/null | sed 's|^\./||' || true)
+    [ -n "$module_list" ] || return 1
+
+    # 快照文件（按项目路径 hash 区分，避免不同项目模块名重名覆盖）
+    local project_hash
+    project_hash=$(printf '%s' "$PROJECT_ROOT_DIR" | shasum -a 256 | awk '{print substr($1,1,16)}')
+    local snapshot_file="$HOME/.cache/java-build-snapshot-${project_hash}.txt"
+    mkdir -p "$(dirname "$snapshot_file")" 2>/dev/null || true
+
+    # 读取上次快照（module:fingerprint 逐行）
+    declare -A prev_fingerprints=()
+    if [ -f "$snapshot_file" ]; then
+        while IFS=: read -r m fp; do
+            [ -n "$m" ] && prev_fingerprints["$m"]="$fp"
+        done < "$snapshot_file"
+    fi
+
+    # 计算每个模块的文件内容 hash 指纹 + 依赖关系
+    declare -A curr_fingerprints=()
+    declare -A module_deps=()   # module -> space-separated dependency MODULE names
+    declare -A artifact_to_module=()  # artifactId -> module name
+    local changed_modules=()
+    local all_modules=()
+    local module module_dir fingerprint
+
+    # 第一遍：计算指纹 + 建 artifactId→module 映射
+    for module in $module_list; do
+        module_dir="$PROJECT_ROOT_DIR/$module"
+        [ -d "$module_dir/src" ] || continue
+        all_modules+=("$module")
+        fingerprint=$( { find "$module_dir/src/main" -type f -exec shasum -a 256 {} + 2>/dev/null; shasum -a 256 "$module_dir/pom.xml" 2>/dev/null; } | sort | shasum -a 256 | awk '{print $1}' )
+        curr_fingerprints["$module"]="$fingerprint"
+        if [ "${prev_fingerprints[$module]+x}" != x ] || [ "${prev_fingerprints[$module]}" != "$fingerprint" ]; then
+            changed_modules+=("$module")
+        fi
+        # 提取模块自身 artifactId（先删 parent 块再取第一个 artifactId）
+        local own_artifact
+        own_artifact=$(sed '/<parent>/,/<\/parent>/d' "$module_dir/pom.xml" 2>/dev/null | grep '<artifactId>' | head -1 | sed 's/.*<artifactId>\([^<]*\)<\/artifactId>.*/\1/')
+        [ -n "$own_artifact" ] && artifact_to_module["$own_artifact"]="$module"
+    done
+
+    # 第二遍：提取依赖（此时 artifact_to_module 已完整）
+    for module in "${all_modules[@]}"; do
+        module_dir="$PROJECT_ROOT_DIR/$module"
+        local deps artifact dep_module
+        deps=$(grep -A2 '<dependency>' "$module_dir/pom.xml" 2>/dev/null | grep '<artifactId>' | sed 's/.*<artifactId>\([^<]*\)<\/artifactId>.*/\1/')
+        for artifact in $deps; do
+            dep_module="${artifact_to_module[$artifact]:-}"
+            [ -n "$dep_module" ] && module_deps["$module"]="${module_deps["$module"]:-}$dep_module "
+        done
+    done
+
+    if [ "${#changed_modules[@]}" -eq 0 ]; then
+        DYNAMIC_CHANGES_RESULT=0
+        : > "$snapshot_file"
+        for module in "${!curr_fingerprints[@]}"; do
+            printf '%s:%s\n' "$module" "${curr_fingerprints[$module]}" >> "$snapshot_file"
+        done
+        return 0
+    fi
+
+    # 依赖展开：changed 模块的依赖者也要构建（迭代到不动点）
+    local -A changed_set=()
+    for module in "${changed_modules[@]}"; do
+        changed_set["$module"]=1
+    done
+    local expanded=true
+    while [ "$expanded" = true ]; do
+        expanded=false
+        for module in "${all_modules[@]}"; do
+            [ -n "${changed_set[$module]+x}" ] && continue
+            # 检查 module 的依赖是否在 changed_set 中
+            local dep
+            for dep in ${module_deps["$module"]:-}; do
+                if [ -n "${changed_set[$dep]+x}" ]; then
+                    changed_set["$module"]=1
+                    expanded=true
+                    break
+                fi
+            done
+        done
+    done
+
+    # 展开后收集变更模块
+    DYNAMIC_CHANGED_MODULES=()
+    for module in "${!changed_set[@]}"; do
+        DYNAMIC_CHANGED_MODULES+=("$module")
+    done
+
+    # 展开后所有模块都变了 → 全量构建
+    local changed_count=${#DYNAMIC_CHANGED_MODULES[@]}
+    local total_count=${#all_modules[@]}
+    if [ "$changed_count" -ge "$total_count" ] && [ "$total_count" -gt 0 ]; then
+        DYNAMIC_CHANGED_MODULES=()
+        DYNAMIC_CHANGES_RESULT=1
+    else
+        DYNAMIC_CHANGES_RESULT=0
+    fi
+
+    : > "$snapshot_file"
+    for module in "${!curr_fingerprints[@]}"; do
+        printf '%s:%s\n' "$module" "${curr_fingerprints[$module]}" >> "$snapshot_file"
+    done
 }
 
 commit_build_snapshot() {
@@ -1596,7 +1661,7 @@ execute_build() {
     # 无变更模块（DYNAMIC_CHANGES_RESULT=0 且数组空）→ 跳过 Maven 构建，直接复用现有产物。
     # 首次运行（DYNAMIC_CHANGES_RESULT=1）或变更模块存在时正常构建。
     if [ -z "$TARGET_MODULE" ] && [ "$INSTALL_MODE" != true ] && [ -z "$bad_class" ] && [ "${DYNAMIC_CHANGES_RESULT:-0}" = "0" ] && [ "${#DYNAMIC_CHANGED_MODULES[@]}" -eq 0 ]; then
-        log_info "源码无变更模块，跳过 Maven 构建，继续打包"
+        log_info "源码无变更，无需构建"
         return 0
     fi
 
@@ -2118,9 +2183,9 @@ create_missing_boot_deploy_packages() {
     done <<< "$selected_rows"
 
     # 没有任何实际产出时给出明确原因，避免“跳过 Maven 后无输出”被误认为卡住或失败。
-    if [ "$DEPLOY_PACKAGE_CREATED" -eq 0 ]; then
+    if [ "$DEPLOY_PACKAGE_CREATED" -eq 0 ] && [ "$BUILD_EXECUTED" != true ]; then
         if [ "$boot_candidates" -eq 0 ] && [ "$DEPLOY_ASSEMBLY_SKIPPED" -gt 0 ]; then
-            log_info "可部署模块均由 Maven assembly 打包，无需额外生成部署包"
+            log_info "无需额外生成部署包"
         elif [ "$boot_candidates" -gt 0 ]; then
             log_info "部署包输入未变化，复用现有产物，无需重新打包"
         else
@@ -2171,8 +2236,6 @@ write_dependency_file() {
 
     local services="${ordered_services[*]}"
     local module_path_values="${module_paths[*]}"
-    local startup_timeout_values=()
-    for _i in "${!ordered_services[@]}"; do startup_timeout_values+=("60"); done
     local fingerprint
     fingerprint=$(structure_fingerprint) || fingerprint="unknown"
     # 写入文件
@@ -2182,7 +2245,6 @@ write_dependency_file() {
         echo "# structure-fingerprint: $fingerprint"
         echo "readonly SERVICE_DEPENDENCY_ORDER=(\"${services// /\" \"}\")"
         echo "readonly SERVICE_MODULE_PATHS=(\"${module_path_values// /\" \"}\")"
-        echo "readonly SERVICE_STARTUP_TIMEOUTS=(\"${startup_timeout_values[*]}\")"
     } > "$DEP_FILE"
     
     local rel_dep_file="${DEP_FILE#$PROJECT_ROOT_DIR/}"; log_info "已生成服务依赖顺序文件: ./$rel_dep_file"
@@ -2204,10 +2266,9 @@ main() {
     # 执行构建
     if execute_build; then
         analyze_build_output || { local status=$?; log_error "解析构建结果失败（退出码: ${status}）"; return "$status"; }
-        if [ "$LOCAL_RUN" = false ]; then
+        if [ "$LOCAL_RUN" = false ] && [ "$BUILD_EXECUTED" = true ]; then
             create_missing_boot_deploy_packages || { local status=$?; log_error "生成部署包失败（退出码: ${status}）"; df -h "$PROJECT_ROOT_DIR" "${TMPDIR:-/tmp}" >&2 || true; return "$status"; }
         fi
-        commit_build_snapshot || die '保存成功构建快照失败'
         local script_end_time=$(date +%s)
         local script_duration=$((script_end_time - script_start_time))
         log_debug "总耗时: ${script_duration}s"

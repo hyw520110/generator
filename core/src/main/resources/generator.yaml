@@ -5,7 +5,7 @@ dataSource:
     sqlPath: ../sql
     driverClassName: com.mysql.cj.jdbc.Driver
     #明文密码
-    url: jdbc:mysql://127.0.0.1:3306/db_20260317202850?autoReconnect=true&useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&useSSL=false
+    url: jdbc:mysql://host.docker.internal:3306/db_20260317202850?autoReconnect=true&useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&useSSL=false
     username: root
     pwd: 123456
     #数据源密码密文配置

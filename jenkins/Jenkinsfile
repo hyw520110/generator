@@ -551,7 +551,7 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
                         echo ">> 单容器部署: ${image}"
                         sh """#!/usr/bin/env bash
 set -euo pipefail
-bash docker_deploy.sh run --image "${image}" --name ${row.serviceName} --port 8082:8082 --profile "${buildOptions.profile ?: 'docker'}" --health-url "http://127.0.0.1:8082/v1/gen/health" --network host --wait 120
+bash docker_deploy.sh run --image "${image}" --name ${row.serviceName} --port 8082:8082 --profile "${buildOptions.profile ?: 'docker'}" --health-url "http://127.0.0.1:8082/v1/gen/health" --wait 120
 """
                     }
                 }

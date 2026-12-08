@@ -266,8 +266,6 @@ bash ./deploy.sh --skip-build --src-dir "\$WORKSPACE/.ci-artifacts/\$BUILD_NUMBE
     } else {
         for (target in targets) {
             try {
-                // 只校验节点存在；在线状态与 deploy-app 标签不参与部署判断
-                if (jenkins.model.Jenkins.get().getNode(target) == null) error "部署节点不存在: ${target}"
                 echo "通过 Jenkins 节点通道发布: ${target}；逐台执行部署"
                 node(target) {
                     ws("${pwd()}@deploy-${env.BUILD_NUMBER}") {
@@ -605,7 +603,6 @@ bash docker_deploy.sh run --image eclipse-temurin:21-jre-alpine --name ${svc} --
                         def failedTargets = []
                         for (target in targets) {
                             try {
-                                if (jenkins.model.Jenkins.get().getNode(target) == null) error "部署节点不存在: ${target}"
                                 node(target) {
                                     ws("${pwd()}@docker-compose-${env.BUILD_NUMBER}") {
                                         try {

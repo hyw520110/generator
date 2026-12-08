@@ -79,16 +79,30 @@ fi
 command -v docker >/dev/null || { error '需要 Docker'; exit 1; }
 docker info >/dev/null || { error 'Docker 不可用'; exit 1; }
 [[ -z "$HEALTH_URL" ]] || command -v curl >/dev/null || { error 'HTTP 健康检查需要 curl'; exit 1; }
-# 自动从 application.yml/properties 检测端口
+# 自动从 application.yml/properties 检测端口（支持从 jar 内读取）
 detect_port() {
     local dir="$1"
-    # application.yml: server: port: 8082
     local port
+    # 1. 检查独立文件 application.yml
     port=$(grep -E '^[[:space:]]*port:[[:space:]]*([0-9]+)' "$dir/application.yml" 2>/dev/null | head -1 | grep -oE '[0-9]+') || true
-    if [ -n "$port" ]; then echo "$port"; return 0; fi
-    # application.properties: server.port=8082
+    [ -n "$port" ] && { echo "$port"; return 0; }
+    # 2. 检查独立文件 application.properties
     port=$(grep -E '^server\.port[[:space:]]*=[[:space:]]*([0-9]+)' "$dir/application.properties" 2>/dev/null | head -1 | grep -oE '[0-9]+') || true
-    if [ -n "$port" ]; then echo "$port"; return 0; fi
+    [ -n "$port" ] && { echo "$port"; return 0; }
+    # 3. 从 jar 内读取 (lib/*.jar)
+    local jar
+    jar=$(find "$dir/lib" -name "*.jar" -type f 2>/dev/null | head -1)
+    if [ -n "$jar" ] && command -v unzip >/dev/null 2>&1; then
+        # application.yml 在 jar 根目录（thin jar）
+        port=$(unzip -p "$jar" "application.yml" 2>/dev/null | grep -E '^[[:space:]]*port:[[:space:]]*([0-9]+)' | head -1 | grep -oE '[0-9]+') || true
+        [ -n "$port" ] && { echo "$port"; return 0; }
+        # application.properties 在 jar 根目录
+        port=$(unzip -p "$jar" "application.properties" 2>/dev/null | grep -E '^server\.port[[:space:]]*=[[:space:]]*([0-9]+)' | head -1 | grep -oE '[0-9]+') || true
+        [ -n "$port" ] && { echo "$port"; return 0; }
+        # BOOT-INF/classes/ (fat jar fallback)
+        port=$(unzip -p "$jar" "BOOT-INF/classes/application.yml" 2>/dev/null | grep -E '^[[:space:]]*port:[[:space:]]*([0-9]+)' | head -1 | grep -oE '[0-9]+') || true
+        [ -n "$port" ] && { echo "$port"; return 0; }
+    fi
     return 1
 }
 

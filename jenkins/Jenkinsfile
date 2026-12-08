@@ -538,6 +538,8 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
                     }
                 }
             }
+            // 清理旧镜像释放磁盘空间
+            sh "docker image prune -f 2>/dev/null || true"
         }
         stage('Docker 单容器部署') {
             when { expression { buildOptions.deploy_action == 'docker_run' } }

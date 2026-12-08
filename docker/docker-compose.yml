@@ -1,17 +1,18 @@
 # generator Compose 编排 — 镜像引用由 CI 环境变量渲染
 #
-#   DOCKER_REGISTRY          镜像仓库（如 harbor.example.com/ops），必填
+#   DOCKER_REGISTRY          镜像仓库前缀（默认 local），如 harbor.example.com/ops
 #   IMAGE_TAG                镜像标签（Jenkins 注入：分支-提交-构建号），必填
+#   SERVICE_NAME             服务名（默认 generator-web），必填
 #   SPRING_PROFILES_ACTIVE   Spring Profile（默认 docker）
 #
 # 用法（部署节点）:
-#   export DOCKER_REGISTRY=harbor.example.com/ops IMAGE_TAG=main-abc1234-12
+#   export DOCKER_REGISTRY=harbor.example.com/ops IMAGE_TAG=main-abc1234-12 SERVICE_NAME=generator-web
 #   docker compose -f docker/docker-compose.yml pull
-#   bash container.sh compose --dir docker up --wait 120
+#   bash docker_deploy.sh compose --dir docker up --wait 120
 
 services:
   generator:
-    image: ${DOCKER_REGISTRY}:${IMAGE_TAG}
+    image: ${DOCKER_REGISTRY:-local}/${SERVICE_NAME:-generator-web}:${IMAGE_TAG}
     container_name: generator-app
     ports:
       - "8082:8082"

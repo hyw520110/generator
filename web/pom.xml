@@ -162,15 +162,6 @@
 					</execution>
 				</executions>
 			</plugin>
-
-			<!-- Spring Boot 运行插件：跳过 repackage，保留 thin jar（manifest Class-Path 指向 lib/） -->
-			<plugin>
-				<groupId>org.springframework.boot</groupId>
-				<artifactId>spring-boot-maven-plugin</artifactId>
-				<configuration>
-					<skip>true</skip>
-				</configuration>
-			</plugin>
 			<!-- 编译插件：设置编译版本、编码 -->
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>

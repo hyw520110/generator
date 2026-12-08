@@ -653,14 +653,15 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
                     if (!fileExists('docker_deploy.sh')) error '缺少容器发布入口 docker_deploy.sh'
                     if (!fileExists('docker/docker-compose.yml')) error '缺少 docker/docker-compose.yml'
                     def targets = buildOptions.deploy_remotes.tokenize(',').collect { it.trim() }.findAll { it }
-                        if (!targets) error 'docker_deploy 必须勾选目标服务器'
-                    def transferName = "docker-deploy-${env.BUILD_NUMBER}"
+                    def composeCmd = 'docker compose -f docker/docker-compose.yml pull && bash docker_deploy.sh compose --dir docker up --wait 120'
+                    if (targets) {
+                        echo ">> 通过 Jenkins 节点通道发布 Docker 容器到: ${targets.join(', ')}"
+                        def transferName = "docker-deploy-${env.BUILD_NUMBER}"
                         stash name: transferName, includes: "docker_deploy.sh,docker/**", useDefaultExcludes: false
-                    def failedTargets = []
+                        def failedTargets = []
                         for (target in targets) {
                             try {
                                 if (!nodesByLabel(label: 'deploy-app', offline: false).contains(target)) error "部署节点已离线或标签无效: ${target}"
-                                echo "通过 Jenkins 节点通道发布 Docker 容器: ${target}"
                                 node(target) {
                                     ws("${pwd()}@docker-deploy-${env.BUILD_NUMBER}") {
                                         try {
@@ -668,8 +669,7 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
                                             withEnv(["DOCKER_REGISTRY=${buildOptions.docker_registry}", "IMAGE_TAG=${env.IMAGE_TAG}", "SPRING_PROFILES_ACTIVE=${buildOptions.profile ?: 'docker'}"]) {
                                                 sh """#!/usr/bin/env bash
 set -euo pipefail
-docker compose -f docker/docker-compose.yml pull
-bash docker_deploy.sh compose --dir docker up --wait 120
+${composeCmd}
 """
                                             }
                                         } finally {
@@ -685,7 +685,16 @@ bash docker_deploy.sh compose --dir docker up --wait 120
                             }
                         }
                         if (failedTargets) error "Docker 部署失败节点: ${failedTargets.join(', ')}；其余节点已按策略执行"
+                    } else {
+                        echo ">> 在 Jenkins 本机执行 Docker Compose 部署"
+                        withEnv(["DOCKER_REGISTRY=${buildOptions.docker_registry}", "IMAGE_TAG=${env.IMAGE_TAG}", "SPRING_PROFILES_ACTIVE=${buildOptions.profile ?: 'docker'}"]) {
+                            sh """#!/usr/bin/env bash
+set -euo pipefail
+${composeCmd}
+"""
+                        }
                     }
+                }
             }
         }
         stage('K8s (Helm) 回滚') {

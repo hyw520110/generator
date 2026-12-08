@@ -630,7 +630,7 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
                         def jarSource = sh(returnStdout: true, script: "find ${row.modulePath}/target -name '*-bin.tar.gz' -type f | head -1").trim()
                         if (!jarSource) error "未找到 ${row.modulePath}/target/*-bin.tar.gz，请先执行 package.sh 构建"
                         echo "制品: ${jarSource}"
-                        sh "DOCKER_BUILDKIT=0 docker build -f ${helpers.shellQuote(env.DOCKERFILE_PATH)} --build-arg MODULE=${helpers.shellQuote(row.modulePath)} --build-arg JAR_SOURCE=${helpers.shellQuote(jarSource)} --build-arg JAR_NAME=${helpers.shellQuote(row.serviceName)} -t ${helpers.shellQuote(fullImageName)} ."
+                        sh "DOCKER_BUILDKIT=1 docker build -f ${helpers.shellQuote(env.DOCKERFILE_PATH)} --build-arg MODULE=${helpers.shellQuote(row.modulePath)} --build-arg JAR_SOURCE=${helpers.shellQuote(jarSource)} --build-arg JAR_NAME=${helpers.shellQuote(row.serviceName)} -t ${helpers.shellQuote(fullImageName)} ."
 
 
                         if (buildOptions.deploy_action == 'docker_push' || buildOptions.deploy_action == 'k8s_deploy') {

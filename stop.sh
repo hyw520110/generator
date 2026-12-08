@@ -755,7 +755,7 @@ unregister_from_nacos() {
     local http_code
     http_code=$(echo "$unregister_response" | tail -n1)
     local body
-    body=$(echo "$unregister_response" | head -n -1)
+    body=$(echo "$unregister_response" | sed '$d')
 
     if [ "$http_code" == "200" ] || [ "$body" == "ok" ]; then
         log_info "成功从Nacos下线服务: $service_name"

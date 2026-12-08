@@ -532,7 +532,8 @@ PY
                     echo "准备部署制品..."
                     if (!env.TARGET_MODULES) { error "未选择任何需要构建的模块" }
                     // 解压 tar.gz 到临时目录供 docker cp 使用
-                    def deployRows = helpers.parseDeployableRows(readFile('.jenkins-deploy-services.tsv'))
+                    def deployTsv = fileExists('.jenkins-deploy-services.tsv') ? '.jenkins-deploy-services.tsv' : '.jenkins-selected-services.tsv'
+                    def deployRows = helpers.parseDeployableRows(readFile(deployTsv))
                     for (row in deployRows) {
                         def tarPath = sh(script: "find ./${row.modulePath.startsWith('./') ? row.modulePath.substring(2) : row.modulePath}/target -name '*-bin.tar.gz' -type f | head -1", returnStdout: true).trim()
                         if (!tarPath) { error "未找到 ${row.serviceName} 的 tar.gz 制品" }
@@ -549,7 +550,8 @@ PY
             steps {
                 script {
                     if (!fileExists('docker_deploy.sh')) error '缺少容器发布入口 docker_deploy.sh'
-                    def deployRows = helpers.parseDeployableRows(readFile('.jenkins-deploy-services.tsv'))
+                    def deployTsv = fileExists('.jenkins-deploy-services.tsv') ? '.jenkins-deploy-services.tsv' : '.jenkins-selected-services.tsv'
+                    def deployRows = helpers.parseDeployableRows(readFile(deployTsv))
                     def deployFailed = []
                     for (row in deployRows) {
                         def extractDir = env."EXTRACT_DIR_${row.serviceName}"

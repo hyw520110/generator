@@ -41,7 +41,7 @@ def configureBuildParameters(Map defaults, List moduleChoices = []) {
     choice(name: 'profile', choices: ['dev', 'test', 'staging', 'prod'], description: '构建 Profile / 部署环境'),
     choice(name: 'builder', choices: ['mvnd', 'mvn'], description: '构建工具：默认 mvnd；mvn 使用普通 Maven'),
     [$class: 'ChoiceParameter', name: 'modules', choiceType: 'PT_CHECKBOX', filterable: true, filterLength: 1, description: '不勾选时由 package.sh 自动检测变更；勾选时构建指定模块及依赖。清单在检出后刷新', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: true, script: moduleScript]]],
-    choice(name: 'deploy_action', choices: ['deploy_host', 'build_only', 'docker_run', 'docker_compose', 'docker_push', 'k8s_deploy', 'rollback'], description: 'deploy_host=主机部署(SSH)；docker_run=单容器；docker_compose=Compose；docker_push=仅构建推送；k8s_deploy=K8s；build_only=仅构建；rollback=回滚'),
+    choice(name: 'deploy_action', choices: ['deploy_host', 'build_only', 'docker_run', 'docker_compose', 'docker_push', 'k8s_deploy'], description: 'deploy_host=主机部署(SSH)；docker_run=单容器；docker_compose=Compose；docker_push=仅构建推送；k8s_deploy=K8s；build_only=仅构建'),
     [$class: 'CascadeChoiceParameter', name: 'deploy_remotes', choiceType: 'PT_CHECKBOX', referencedParameters: 'deploy_action', description: '勾选带 deploy-app 标签的在线节点；仅 deploy_host 动作生效，不默认勾选', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: false, script: targetScript]]],
     choice(name: 'rollback_on_failure', choices: ['continue', 'abort', 'rollback'], description: '失败处理：continue=失败继续（默认），abort=失败中止，rollback=按环境策略尝试回滚并中止；任何失败均使任务最终失败'),
     booleanParam(name: 'fast_mode', defaultValue: true, description: '跳过测试与可选质量检查；staging/prod 禁止'),
@@ -91,8 +91,8 @@ def validateAndResolveServices(Map buildOptions, Map pipelineDefaults, def helpe
     if ((buildOptions.profile == 'staging' || buildOptions.profile == 'prod') && buildOptions.fast_mode) {
         error "staging/prod 环境禁止启用 fast_mode，请开启完整测试、质量扫描与安全检查。"
     }
-    if ((buildOptions.deploy_action == 'k8s_deploy' || buildOptions.deploy_action == 'rollback') && !buildOptions.K8S_CLUSTER?.tokenize(',')?.find { !it.contains(':disabled') }) {
-        error "k8s_deploy/rollback 必须选择至少一个可用 K8s 集群。"
+    if (buildOptions.deploy_action == 'k8s_deploy' && !buildOptions.K8S_CLUSTER?.tokenize(',')?.find { !it.contains(':disabled') }) {
+        error "k8s_deploy 必须选择至少一个可用 K8s 集群。"
     }
     if (buildOptions.deploy_action == 'deploy_host') {
         def requestedTargets = buildOptions.deploy_remotes?.tokenize(',')?.collect { it.trim() }?.findAll { it } ?: []
@@ -101,7 +101,7 @@ def validateAndResolveServices(Map buildOptions, Map pipelineDefaults, def helpe
         def knownTargets = nodesByLabel(label: 'deploy-app', offline: false)
         if (requestedTargets.any { !knownTargets.contains(it) }) error '部署目标已离线或不再带有 deploy-app 标签，请刷新参数页'
     }
-    if (buildOptions.deploy_action in ['k8s_deploy', 'rollback']) {
+    if (buildOptions.deploy_action == 'k8s_deploy') {
         if (!(buildOptions.profile ==~ /[a-z0-9]([-a-z0-9]*[a-z0-9])?/) || buildOptions.profile.size() > 63) error 'K8s namespace 无效'
         def clusters = buildOptions.K8S_CLUSTER.tokenize(',').findAll { !it.contains(':disabled') }.collect { it.replaceAll(/:selected$/, '').trim() }
         if (clusters.any { !(it ==~ /[A-Za-z0-9_.-]+/) }) error '集群标识无效'
@@ -294,7 +294,7 @@ pipeline {
                     def causes = currentBuild.getBuildCauses()
                     def isManual = causes.any { cause -> cause._class != null && cause._class.contains('UserIdCause') }
                     if (!isManual) {
-                        echo "⚠️ 自动构建已禁用（auto_build_enabled=false），中止本次 SCM 轮询触发的构建。"
+                        echo "自动构建已禁用（auto_build_enabled=false），中止 SCM 轮询触发的构建"
                         currentBuild.result = 'NOT_BUILT'
                         currentBuild.description = "自动构建已禁用，跳过 SCM 触发的构建"
                         error("自动构建已禁用，中止 SCM 触发的构建")
@@ -419,7 +419,6 @@ PY
             steps { script { validateAndResolveServices(buildOptions, pipelineDefaults, helpers, webhookTriggers) } }
         }
         stage('编译构建与扫描') {
-            when { expression { buildOptions.deploy_action != 'rollback' } }
             stages {
                 stage('编译打包 (JAR产物)') {
                     steps {
@@ -501,7 +500,6 @@ PY
             steps { timeout(time: 5, unit: 'MINUTES') { waitForQualityGate abortPipeline: true } }
         }
         stage('归档构建制品') {
-            when { expression { buildOptions.deploy_action != 'rollback' } }
             steps {
                 archiveArtifacts artifacts: '**/target/*.jar,**/target/*-bin.tar.gz', excludes: '**/*-sources.jar,**/*-javadoc.jar,**/*-tests.jar', fingerprint: true, allowEmptyArchive: false
             }
@@ -615,10 +613,6 @@ ${composeCmd}
                     }
                 }
             }
-        }
-        stage('K8s (Helm) 回滚') {
-            when { expression { buildOptions.deploy_action == 'rollback' } }
-            steps { script { helpers.executeK8sRollback(buildOptions.profile, buildOptions.K8S_CLUSTER) } }
         }
         stage('生产发布审批') {
             agent none

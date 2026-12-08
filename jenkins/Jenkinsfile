@@ -209,6 +209,10 @@ set -euo pipefail
 }
 
 def deployHostServices(Map buildOptions, def helpers) {
+    if (!env.TARGET_SERVICES?.trim()) {
+        echo ">> 无变更服务，本次不部署主机"
+        return
+    }
     sh '''#!/usr/bin/env bash
 set -euo pipefail
 python3 "$JENKINS_HELPER_DIR/ci/archive_services.py" --workspace "$WORKSPACE" --services .jenkins-selected-services.tsv --output ".ci-artifacts/$BUILD_NUMBER"
@@ -220,10 +224,6 @@ python3 "$JENKINS_HELPER_DIR/ci/archive_services.py" --workspace "$WORKSPACE" --
     def transferName = "host-deploy-${env.BUILD_NUMBER}"
     stash name: transferName, includes: "deploy.sh,start.sh,stop.sh,status.sh,skywalking-agent.sh,gen_manifest.sh,.service-order.conf,.ci-artifacts/${env.BUILD_NUMBER}/**", useDefaultExcludes: false
     def targets = buildOptions.deploy_remotes.tokenize(',').collect { it.trim() }.findAll { it }
-    if (!env.TARGET_SERVICES?.trim()) {
-        echo ">> 无变更服务，本次不部署主机"
-        return
-    }
     def abortOnFailure = buildOptions.deploy_failure_policy == 'abort'
     def failedTargets = []
     def deployEnvironment = [

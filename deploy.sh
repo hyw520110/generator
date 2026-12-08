@@ -391,6 +391,15 @@ find_support_file() {
     fi
 }
 
+# 文件级部署清单工具（gen_manifest.sh）：用于细粒度增量判断。
+# app jar 采用内容 hash（忽略 ZIP 时间戳），同源码重打不产生假差异。
+GEN_MANIFEST_SCRIPT=""
+if [ -f "$CURRENT_DIR/gen_manifest.sh" ]; then
+    GEN_MANIFEST_SCRIPT="$CURRENT_DIR/gen_manifest.sh"
+elif [ -f "$SCRIPT_DIR/gen_manifest.sh" ]; then
+    GEN_MANIFEST_SCRIPT="$SCRIPT_DIR/gen_manifest.sh"
+fi
+
 should_backup_service() {
     if [ "$IS_DEV_MODE" = true ] && [ "${DEV_MODE_BACKUP:-false}" != "true" ]; then
         return 1
@@ -719,6 +728,9 @@ deploy_service() (
         if mkdir -p "$staging_dir/lib" "$staging_dir/conf" && cp "$pkg" "$staging_dir/lib/$name.jar"; then
             package_ready=true
         fi
+    elif [ -n "${PKG_EXTRACT_DIR:-}" ] && [ -d "${PKG_EXTRACT_DIR}/bin" ]; then
+        # 复用 execute_deployment_plan 预解压的目录（文件级增量已解压过）
+        if rsync -a "${PKG_EXTRACT_DIR}/" "$staging_dir/"; then package_ready=true; fi
     elif tar -xzf "$pkg" -C "$staging_dir" --strip-components=1; then
         package_ready=true
     fi
@@ -856,7 +868,27 @@ execute_deployment_plan() {
         old_context=$(awk -v name="$pn" -v service="$s" '$2 == name && $3 == service {print $4; exit}' "$new_m")
         context=$(deployment_context_hash "$s") || return 1
         unchanged=false; ok=false
-        if [ "$FORCE_DEPLOYMENT" != true ] && [ "$ph" = "$old_h" ] && [ "$context" = "$old_context" ] && [ -x "$DEPLOY_BASE_DIR/$s/bin/start.sh" ]; then
+        # 文件级增量：解压一次生成清单，与上次部署的文件清单对比。
+        # app jar 用内容 hash（忽略 ZIP 时间戳），同源码重打不会误判为变化。
+        # 清单工具不可用时回退到整包 hash 判断（保守方向：宁可多传不漏传）。
+        local pkg_unchanged=false pkg_extract="" new_pm=""
+        if [ "$FORCE_DEPLOYMENT" != true ] && [ -z "$JAR_FILE" ]; then
+            if [ -n "$GEN_MANIFEST_SCRIPT" ]; then
+                pkg_extract=$(mktemp -d "${DEPLOY_BASE_DIR}/.pkg-extract.XXXXXX") || pkg_extract=""
+                if [ -n "$pkg_extract" ] && tar -xzf "$p" -C "$pkg_extract" --strip-components=1 2>/dev/null; then
+                    new_pm=$(mktemp "${DEPLOY_BASE_DIR}/.pkg-manifest.XXXXXX") || new_pm=""
+                    if [ -n "$new_pm" ] && bash "$GEN_MANIFEST_SCRIPT" --dir "$pkg_extract" --service-name "$s" > "$new_pm" 2>/dev/null; then
+                        if [ -z "$(bash "$GEN_MANIFEST_SCRIPT" --diff "${DEPLOY_BASE_DIR}/.deploy-files/${s}.manifest" "$new_pm" 2>/dev/null)" ]; then
+                            pkg_unchanged=true
+                            log_info "$s 的交付物文件级清单无变化（内容 hash 对比）"
+                        fi
+                    fi
+                fi
+            else
+                [ "$ph" = "$old_h" ] && pkg_unchanged=true
+            fi
+        fi
+        if [ "$FORCE_DEPLOYMENT" != true ] && [ "$pkg_unchanged" = true ] && [ "$context" = "$old_context" ] && [ -x "$DEPLOY_BASE_DIR/$s/bin/start.sh" ]; then
             unchanged=true
             if service_is_running "$s"; then
                 if check_service_health; then ok=true; fi
@@ -864,8 +896,12 @@ execute_deployment_plan() {
                 log_info "$s 的包未变化，但进程未运行，尝试启动"
                 if run_start_script_with_timeout "$s" "$DEPLOY_BASE_DIR/$s" "$STARTUP_TIMEOUT" && check_service_health; then ok=true; fi
             fi
-        elif deploy_service "$s"; then
-            ok=true
+        else
+            # 复用预解压目录，避免 deploy_service 二次解压
+            if [ -n "$pkg_extract" ] && [ -d "${pkg_extract}/bin" ]; then
+                PKG_EXTRACT_DIR="$pkg_extract"
+            fi
+            if deploy_service "$s"; then ok=true; fi
         fi
         if [ "$ok" = true ]; then
             if [ "$unchanged" = true ]; then
@@ -876,11 +912,20 @@ execute_deployment_plan() {
                 awk -v name="$pn" -v service="$s" '!($2 == name && ($3 == service || $3 == ""))' "$new_m" > "$new_m.next" || return 1
                 printf '%s %s %s %s\n' "$ph" "$pn" "$s" "$context" >> "$new_m.next" || return 1
                 mv "$new_m.next" "$new_m" || return 1
+                # 安装文件级清单，供下次部署做细粒度增量对比
+                if [ -n "$new_pm" ] && [ -s "$new_pm" ]; then
+                    mkdir -p "${DEPLOY_BASE_DIR}/.deploy-files" 2>/dev/null || true
+                    cp "$new_pm" "${DEPLOY_BASE_DIR}/.deploy-files/${s}.manifest" 2>/dev/null || log_warn "安装 $s 文件级清单失败"
+                fi
             fi
         else
             ((fail+=1)); failed_services+=("$s")
             [ "$FAIL_FAST" != true ] || break
         fi
+        # 清理本服务的临时解压目录与清单
+        [ -n "$pkg_extract" ] && rm -rf "$pkg_extract" 2>/dev/null || true
+        [ -n "$new_pm" ] && rm -f "$new_pm" 2>/dev/null || true
+        PKG_EXTRACT_DIR=""
     done
     if [ -s "$new_m" ]; then mv "$new_m" "$REMOTE_MANIFEST_PATH" || return 1; else rm -f "$new_m"; fi
     log_info "任务结束: 成功 $succ, 失败 $fail, 跳过 $skip (总耗时 $(format_duration_ms $(($(get_now_ms) - start))))"
@@ -985,6 +1030,9 @@ distribute_to_remote() {
     checksum_name=$(basename "$checksums")
     if [ -f "$DEPENDENCY_FILE" ]; then
         files+=("$DEPENDENCY_FILE")
+    fi
+    if [ -f "$CURRENT_DIR/gen_manifest.sh" ]; then
+        files+=("$CURRENT_DIR/gen_manifest.sh")
     fi
     for item in "${SCRIPTS_AND_CONFIGS[@]}"; do
         local support_file

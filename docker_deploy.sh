@@ -8,6 +8,7 @@ AGENT_NAME="" AGENT_BACKEND="" DIRECTORY="$SCRIPT_DIR" ACTION=up
 AGENT_JAR="${CONTAINER_SKYWALKING_AGENT_JAR:-/opt/skywalking-agent/skywalking-agent.jar}"
 HEALTH_URL="" WAIT_SECONDS=60 PURGE=false ENV_FILE=""
 VOLUMES=()
+FILES_FILE="" MANIFEST_FILE=""
 error() { printf '[ERROR] %s\n' "$*" >&2; }
 help() {
     cat <<'EOF'
@@ -15,6 +16,11 @@ help() {
   container.sh run --image IMAGE [--name NAME] [--port HOST:CONTAINER]
       [--jvm OPTS] [--profile PROFILE] [--env-file FILE] [--volume SRC:DST]
       [--health-url URL] [--wait SECONDS] [--dry-run]
+      [--files-file LIST] [--manifest MANIFEST]
+
+  --files-file LIST   增量模式：只发布清单中列出的相对路径文件（配合 gen_manifest.sh --diff）
+  --manifest MANIFEST 发布成功后把清单写入容器 /app/.deploy-files.manifest，
+                      下次部署用于对比实现细粒度增量
   container.sh compose --dir DIR [build|up|down|restart|status|logs|cleanup]
       [--wait SECONDS] [--purge] [--dry-run]
 
@@ -36,7 +42,7 @@ case "$MODE" in
 esac
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --image|--name|--port|--jvm|--profile|--env-file|--volume|--health-url|--wait|--dir|--agent-jar|--agent-name|--agent-backend|--network|--source-dir|--command|--agent-dir)
+        --image|--name|--port|--jvm|--profile|--env-file|--volume|--health-url|--wait|--dir|--agent-jar|--agent-name|--agent-backend|--network|--source-dir|--command|--agent-dir|--files-file|--manifest)
             [[ $# -ge 2 && -n "$2" ]] || { error "参数 $1 缺少值"; exit 1; }
             case "$1" in
                 --image) IMAGE="$2" ;; --name) NAME="$2" ;; --port) PORT="$2" ;;
@@ -44,6 +50,7 @@ while [[ $# -gt 0 ]]; do
                 --volume) VOLUMES+=("$2") ;; --health-url) HEALTH_URL="$2" ;;
                 --wait) WAIT_SECONDS="$2" ;; --dir) DIRECTORY="$2" ;;
                 --agent-jar) AGENT_JAR="$2" ;; --agent-name) AGENT_NAME="$2" ;; --agent-backend) AGENT_BACKEND="$2" ;; --network) NETWORK="$2" ;; --source-dir) SOURCE_DIR="$2" ;; --command) COMMAND="$2" ;; --agent-dir) AGENT_DIR="$2" ;;
+                --files-file) FILES_FILE="$2" ;; --manifest) MANIFEST_FILE="$2" ;;
             esac
             shift 2 ;;
         --dry-run) DRY_RUN=true; shift ;;
@@ -56,6 +63,8 @@ done
 [[ "$WAIT_SECONDS" =~ ^[1-9][0-9]*$ && ${#WAIT_SECONDS} -le 6 ]] || { error '等待时间必须为正整数'; exit 1; }
 [[ -z "$HEALTH_URL" || "$HEALTH_URL" =~ ^https?://[^[:space:]]+$ ]] || { error '健康检查只支持 HTTP/HTTPS URL'; exit 1; }
 [[ -z "$ENV_FILE" || -f "$ENV_FILE" ]] || { error 'env 文件不存在'; exit 1; }
+[[ -z "$FILES_FILE" || -f "$FILES_FILE" ]] || { error '增量文件清单不存在'; exit 1; }
+[[ -z "$MANIFEST_FILE" || -f "$MANIFEST_FILE" ]] || { error '部署清单文件不存在'; exit 1; }
 if [[ "$MODE" == run ]]; then
     [[ "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$ ]] || { error '镜像引用格式无效'; exit 1; }
     NAME="${NAME:-${IMAGE##*/}}"; NAME="${NAME%%:*}"; NAME="${NAME%%@*}"
@@ -206,11 +215,21 @@ RUN+=("$IMAGE")
 [[ -n "$COMMAND" ]] && RUN+=("sh" "-c" "$COMMAND")
 if "${RUN[@]}"; then
     if [[ -n "$SOURCE_DIR" && -d "$SOURCE_DIR" ]]; then
-        docker cp "$SOURCE_DIR/." "$NAME:/app/" >/dev/null 2>&1 || true
+        if [[ -n "$FILES_FILE" ]]; then
+            # 增量模式：只 cp 清单中变化的文件（目录级全量 docker cp 的替代）
+            while IFS= read -r rel; do
+                [[ -n "$rel" ]] || continue
+                docker exec "$NAME" mkdir -p "/app/$(dirname "$rel")" >/dev/null 2>&1 || true
+                docker cp "$SOURCE_DIR/$rel" "$NAME:/app/$rel" >/dev/null 2>&1 || { error "复制文件失败: $rel"; exit 1; }
+            done < "$FILES_FILE"
+        else
+            docker cp "$SOURCE_DIR/." "$NAME:/app/" >/dev/null 2>&1 || true
+        fi
     fi
     if wait_container "$NAME"; then
         PUBLISHED=true
         [[ -z "$OLD_NAME" ]] || docker rm "$OLD_NAME" >/dev/null || error '发布已成功，旧容器保留待清理'
+        [[ -z "$MANIFEST_FILE" ]] || docker cp "$MANIFEST_FILE" "$NAME:/app/.deploy-files.manifest" >/dev/null 2>&1 || true
         printf '容器发布成功: %s\n' "$NAME"
     else
         docker rm -f "$NAME" >/dev/null 2>&1 || true

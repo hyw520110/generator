@@ -137,8 +137,11 @@ def validateAndResolveServices(Map buildOptions, Map pipelineDefaults, def helpe
     writeFile file: '.jenkins-deployable-services.tsv', text: helpers.rowsToTsv(deployableRows) + '\n'
     writeFile file: '.jenkins-selected-services.tsv', text: helpers.rowsToTsv(selectedRows) + '\n'
     def requestedModules = buildOptions.modules?.toString()?.split(',')?.collect { it.trim() }?.findAll { it && it != 'ALL' } ?: []
-    env.TARGET_MODULES = selectedRows ? selectedRows.collect { it.modulePath }.join(',') : (requestedModules ? requestedModules.collect { it.contains('|') ? it.split(/\|/, 2)[1] : it }.join(',') : '')
-    env.TARGET_SERVICES = selectedRows.collect { it.serviceName }.join(',')
+    // 构建模块：仅用户显式选择时传给 package.sh；未选择时留空，由 package.sh 内部自动识别变更模块
+    // （含公共依赖模块的传递构建），并写入构建快照供下次比对。
+    env.TARGET_MODULES = (requestedModules && selectedRows) ? selectedRows.collect { it.modulePath }.join(',') : ''
+    // 部署服务：显式选择时部署所选；未选择时由下方变更检测决定，无变更则不部署
+    env.TARGET_SERVICES = (requestedModules && selectedRows) ? selectedRows.collect { it.serviceName }.join(',') : ''
 
     // 变更检测：用户未选模块时，只部署变更服务（复用 package.sh --list-changed）
     if (!requestedModules && deployableRows) {
@@ -149,6 +152,9 @@ def validateAndResolveServices(Map buildOptions, Map pipelineDefaults, def helpe
             writeFile file: '.jenkins-selected-services.tsv', text: helpers.rowsToTsv(changedRows) + '\n'
             env.TARGET_SERVICES = changedRows.collect { it.serviceName }.join(',')
             echo ">> 检测到变更服务: ${env.TARGET_SERVICES}"
+        } else {
+            // 无变更：清空选择清单，所有部署动作（主机/Docker）本次都不执行
+            writeFile file: '.jenkins-selected-services.tsv', text: ''
         }
         sh 'rm -f .jenkins-changed-services.tsv 2>/dev/null || true'
     }
@@ -212,8 +218,12 @@ python3 "$JENKINS_HELPER_DIR/ci/archive_services.py" --workspace "$WORKSPACE" --
         if (!fileExists(file)) error "主机发布缺少配套脚本: ${file}"
     }
     def transferName = "host-deploy-${env.BUILD_NUMBER}"
-    stash name: transferName, includes: "deploy.sh,start.sh,stop.sh,status.sh,skywalking-agent.sh,.service-order.conf,.ci-artifacts/${env.BUILD_NUMBER}/**", useDefaultExcludes: false
+    stash name: transferName, includes: "deploy.sh,start.sh,stop.sh,status.sh,skywalking-agent.sh,gen_manifest.sh,.service-order.conf,.ci-artifacts/${env.BUILD_NUMBER}/**", useDefaultExcludes: false
     def targets = buildOptions.deploy_remotes.tokenize(',').collect { it.trim() }.findAll { it }
+    if (!env.TARGET_SERVICES?.trim()) {
+        echo ">> 无变更服务，本次不部署主机"
+        return
+    }
     def abortOnFailure = buildOptions.deploy_failure_policy == 'abort'
     def failedTargets = []
     def deployEnvironment = [
@@ -543,9 +553,9 @@ PY
             steps {
                 script {
                     echo "准备部署制品..."
-                    if (!env.TARGET_MODULES) { error "未选择任何需要构建的模块" }
-                    // 解压 tar.gz 到临时目录供 docker cp 使用
                     def deployRows = helpers.parseDeployableRows(readFile('.jenkins-selected-services.tsv'))
+                    if (!deployRows) { echo '>> 无变更服务，跳过部署制品准备'; return }
+                    if (!env.TARGET_MODULES) { error "未选择任何需要构建的模块" }
                     for (row in deployRows) {
                         def tarPath = sh(script: "find ./${row.modulePath.startsWith('./') ? row.modulePath.substring(2) : row.modulePath}/target -name '*-bin.tar.gz' -type f | head -1", returnStdout: true).trim()
                         if (!tarPath) { error "未找到 ${row.serviceName} 的 tar.gz 制品" }

@@ -35,14 +35,14 @@ def extractJacocoCoverageMetrics(def build) {
 def configureBuildParameters(Map defaults, List moduleChoices = []) {
     def literal = { values -> '[' + values.collect { "'" + it.toString().replace('\\', '\\\\').replace("'", "\\'") + "'" }.join(',') + ']' }
     def moduleScript = 'return ' + literal(moduleChoices)
-    def targetScript = 'if (deploy_action != "deploy_host") return [];\nreturn jenkins.model.Jenkins.get().nodes.findAll { node -> node.toComputer()?.online && node.assignedLabels.any { label -> label.name == "deploy-app" } }.collect { it.nodeName }.sort()'
+    def targetScript = 'if (deploy_action != "deploy_host") return [];\ndef nodes = jenkins.model.Jenkins.get().nodes.findAll { node -> node.toComputer()?.online && node.assignedLabels.any { label -> label.name == "deploy-app" } }.collect { it.nodeName }.sort();\nif (nodes.isEmpty()) return ["localhost"];\nreturn nodes'
     return [
     (defaults.sourceDirectory ? choice(name: 'branch', choices: defaults.branches, description: 'WORKTREE 使用当前修改；其他选项构建指定分支提交') : gitParameter(name: 'branch', type: 'PT_BRANCH', defaultValue: scm.branches[0].name.replaceFirst(/^\*\//, '').replaceFirst(/^origin\//, ''), branchFilter: 'origin/(.*)', sortMode: 'ASCENDING_SMART', selectedValue: 'DEFAULT', quickFilterEnabled: true, description: '从任务 SCM 选择构建分支')),
     choice(name: 'profile', choices: ['dev', 'test', 'staging', 'prod'], description: '构建 Profile / 部署环境'),
     choice(name: 'builder', choices: ['mvnd', 'mvn'], description: '构建工具：默认 mvnd；mvn 使用普通 Maven'),
     [$class: 'ChoiceParameter', name: 'modules', choiceType: 'PT_CHECKBOX', filterable: true, filterLength: 1, description: '不勾选时由 package.sh 自动检测变更；勾选时构建指定模块及依赖。清单在检出后刷新', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: true, script: moduleScript]]],
     choice(name: 'deploy_action', choices: ['deploy_host', 'build_only', 'docker_run', 'docker_compose', 'docker_push', 'k8s_deploy'], description: 'deploy_host=主机部署(SSH)；docker_run=单容器；docker_compose=Compose；docker_push=仅构建推送；k8s_deploy=K8s；build_only=仅构建'),
-    [$class: 'CascadeChoiceParameter', name: 'deploy_remotes', choiceType: 'PT_CHECKBOX', referencedParameters: 'deploy_action', description: '勾选带 deploy-app 标签的在线节点；仅 deploy_host 动作生效，不默认勾选', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: false, script: targetScript]]],
+    [$class: 'CascadeChoiceParameter', name: 'deploy_remotes', choiceType: 'PT_CHECKBOX', referencedParameters: 'deploy_action', description: '勾选带 deploy-app 标签的在线节点；仅 deploy_host 动作生效，不默认勾选', script: [$class: 'GroovyScript', fallbackScript: [classpath: [], sandbox: true, script: 'return []'], script: [classpath: [], sandbox: true, script: targetScript]]],
     choice(name: 'on_failure', choices: ['continue', 'abort', 'rollback'], description: '失败处理：continue=失败继续（默认），abort=失败中止，rollback=按环境策略尝试回滚并中止；任何失败均使任务最终失败'),
     booleanParam(name: 'fast_mode', defaultValue: true, description: '跳过测试与可选质量检查；staging/prod 禁止'),
     booleanParam(name: 'run_sonar', defaultValue: false, description: '执行 SonarQube 及质量门禁'),
@@ -96,10 +96,10 @@ def validateAndResolveServices(Map buildOptions, Map pipelineDefaults, def helpe
     }
     if (buildOptions.deploy_action == 'deploy_host') {
         def requestedTargets = buildOptions.deploy_remotes?.tokenize(',')?.collect { it.trim() }?.findAll { it } ?: []
-        if (!requestedTargets) error '主机部署必须勾选目标服务器'
+        if (!requestedTargets) requestedTargets = ['localhost']
         if (requestedTargets.any { !(it ==~ /[A-Za-z0-9_.@#-]+/) }) error '部署目标标识无效'
         def knownTargets = nodesByLabel(label: 'deploy-app', offline: false)
-        if (requestedTargets.any { !knownTargets.contains(it) }) error '部署目标已离线或不再带有 deploy-app 标签，请刷新参数页'
+        if (requestedTargets.any { !knownTargets.contains(it) && it != 'localhost' }) error '部署目标已离线或不再带有 deploy-app 标签，请刷新参数页'
     }
     if (buildOptions.deploy_action == 'k8s_deploy') {
         if (!(buildOptions.profile ==~ /[a-z0-9]([-a-z0-9]*[a-z0-9])?/) || buildOptions.profile.size() > 63) error 'K8s namespace 无效'

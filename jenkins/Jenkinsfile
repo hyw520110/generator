@@ -69,7 +69,7 @@ def configureBuildParameters(Map defaults, List moduleChoices = []) {
     booleanParam(name: 'run_sql_review', defaultValue: false, description: '执行轻量 SQL 规则检查'),
     booleanParam(name: 'auto_build_enabled', defaultValue: false, description: '允许自动触发；关闭时仅手动触发继续'),
     choice(name: 'feishu_notify_policy', choices: ['failure_only', 'failure_or_unstable', 'always', 'disabled'], description: '可选通知策略'),
-    stringParam(name: 'docker_registry', defaultValue: '', description: 'Docker 镜像仓库地址')
+    string(name: 'docker_registry', defaultValue: '', description: 'Docker 镜像仓库地址')
     ]
 }
 

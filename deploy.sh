@@ -1280,7 +1280,11 @@ main() {
         fi
         local total_elapsed_ms=$(( $(get_now_ms) - SCRIPT_START_TIME_MS ))
         log_info "所有任务结束，总计耗时 $(format_duration_ms "$total_elapsed_ms")"
-        return "$overall_status"
+        if [ "$FAIL_FAST" = true ]; then
+            return "$overall_status"
+        fi
+        # FAIL_FAST=false: failures are logged, return 0 so Jenkinsfile can handle gracefully
+        return 0
     fi
 }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

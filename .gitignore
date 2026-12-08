@@ -26,3 +26,7 @@ velocity_to_freemarker_converter.pl
 **/output/**
 **/output.tmp.*
 **/.github/**
+
+# package.sh 服务依赖顺序文件
+.service-order.conf
+.service-order.override

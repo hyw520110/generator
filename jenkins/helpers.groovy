@@ -1,12 +1,12 @@
 def parseDeployableRows = { String tsv ->
     return tsv.readLines().findAll { it?.trim() }.collect { line ->
         def parts = line.split('\t', -1)
-        if (parts.size() != 4 || !(parts[0] ==~ /[0-9]+/) ||
+        if (parts.size() < 4 || parts.size() > 5 || !(parts[0] ==~ /[0-9]+/) ||
             !(parts[1] ==~ /[A-Za-z0-9_.\/-]+/) || parts[1].startsWith('/') || parts[1].tokenize('/').contains('..') ||
             !(parts[2] ==~ /[A-Za-z0-9_][A-Za-z0-9_.-]*/) || !(parts[3] ==~ /[A-Za-z0-9_-]+/)) {
             error 'package.sh 模块清单格式或标识无效，拒绝用于发布'
         }
-        [order: parts[0], modulePath: parts[1], serviceName: parts[2], helmKey: parts[3]]
+        [order: parts[0], modulePath: parts[1], serviceName: parts[2], helmKey: parts[3], startupTimeout: parts.size() > 4 ? parts[4] : '60']
     }
 }
 

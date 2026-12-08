@@ -649,7 +649,7 @@ collect_deployable_module_rows_unsorted() {
                 local helm_key
                 helm_key=$(helm_key_for_service "$service_name")
                 order=$((order + 1))
-                printf '%s\t%s\t%s\t%s\n' "$order" "$full_module_path" "$service_name" "$helm_key"
+                printf '%s\t%s\t%s\t%s\t%s\n' "$order" "$full_module_path" "$service_name" "$helm_key" "60"
             fi
         done < "$temp_file"
     done
@@ -829,7 +829,7 @@ sort_deployable_module_rows_bash() {
     local order=0
     for row in "${emitted_rows[@]}"; do
         order=$((order + 1))
-        printf '%s\t%s\t%s\t%s\n' "$order" "$(row_module_path "$row")" "$(row_service_name "$row")" "${row##*$'\t'}"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$order" "$(row_module_path "$row")" "$(row_service_name "$row")" "${row##*$'\t'}" "60"
     done
 }
 
@@ -2150,6 +2150,8 @@ write_dependency_file() {
 
     local services="${ordered_services[*]}"
     local module_path_values="${module_paths[*]}"
+    local startup_timeout_values=()
+    for _i in "${!ordered_services[@]}"; do startup_timeout_values+=("60"); done
     local fingerprint
     fingerprint=$(structure_fingerprint) || fingerprint="unknown"
     # 写入文件
@@ -2159,6 +2161,7 @@ write_dependency_file() {
         echo "# structure-fingerprint: $fingerprint"
         echo "readonly SERVICE_DEPENDENCY_ORDER=(\"${services// /\" \"}\")"
         echo "readonly SERVICE_MODULE_PATHS=(\"${module_path_values// /\" \"}\")"
+        echo "readonly SERVICE_STARTUP_TIMEOUTS=(\"${startup_timeout_values[*]}\")"
     } > "$DEP_FILE"
     
     local rel_dep_file="${DEP_FILE#$PROJECT_ROOT_DIR/}"; log_info "已生成服务依赖顺序文件: ./$rel_dep_file"

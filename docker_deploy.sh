@@ -60,7 +60,12 @@ if [[ "$MODE" == run ]]; then
     [[ "$IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$ ]] || { error '镜像引用格式无效'; exit 1; }
     NAME="${NAME:-${IMAGE##*/}}"; NAME="${NAME%%:*}"; NAME="${NAME%%@*}"
     [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { error '容器名格式无效'; exit 1; }
-    [[ "$PORT" =~ ^([0-9]+):([0-9]+)$ ]] || { error '端口格式必须为 HOST:CONTAINER'; exit 1; }
+    if [ -n "$PORT" ]; then
+        [[ "$PORT" =~ ^([0-9]+):([0-9]+)$ ]] || { error '端口格式必须为 HOST:CONTAINER'; exit 1; }
+        for number in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; do
+            [[ ${#number} -le 5 ]] && (( 10#$number >= 1 && 10#$number <= 65535 )) || { error '端口超出范围'; exit 1; }
+        done
+    fi
     for number in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; do
         [[ ${#number} -le 5 ]] && (( 10#$number >= 1 && 10#$number <= 65535 )) || { error '端口超出范围'; exit 1; }
     done
@@ -77,6 +82,19 @@ fi
 command -v docker >/dev/null || { error '需要 Docker'; exit 1; }
 docker info >/dev/null || { error 'Docker 不可用'; exit 1; }
 [[ -z "$HEALTH_URL" ]] || command -v curl >/dev/null || { error 'HTTP 健康检查需要 curl'; exit 1; }
+# 自动从 application.yml/properties 检测端口
+detect_port() {
+    local dir="$1"
+    # application.yml: server: port: 8082
+    local port
+    port=$(grep -E '^[[:space:]]*port:[[:space:]]*([0-9]+)' "$dir/application.yml" 2>/dev/null | head -1 | grep -oE '[0-9]+') || true
+    if [ -n "$port" ]; then echo "$port"; return 0; fi
+    # application.properties: server.port=8082
+    port=$(grep -E '^server\.port[[:space:]]*=[[:space:]]*([0-9]+)' "$dir/application.properties" 2>/dev/null | head -1 | grep -oE '[0-9]+') || true
+    if [ -n "$port" ]; then echo "$port"; return 0; fi
+    return 1
+}
+
 wait_container() {
     local container="$1" deadline="${HEALTH_DEADLINE:-$((SECONDS + WAIT_SECONDS))}" state stable=0
     while (( SECONDS < deadline )); do
@@ -154,7 +172,13 @@ if docker container inspect "$NAME" >/dev/null 2>&1; then
     if ! docker rename "$NAME" "$OLD_NAME"; then docker start "$NAME" >/dev/null || true; exit 1; fi
     OLD_RENAMED=true
 fi
-RUN=(docker run -d --restart=unless-stopped --name "$NAME" -p "$PORT" --workdir /app --add-host=host.docker.internal:host-gateway)
+# Auto-detect port from SOURCE_DIR if not explicitly set
+if [[ -z "$PORT" && -n "$SOURCE_DIR" && -d "$SOURCE_DIR" ]]; then
+    PORT=$(detect_port "$SOURCE_DIR" 2>/dev/null || true)
+    [[ -n "$PORT" ]] && PORT="$PORT:$PORT" || PORT=""
+fi
+RUN=(docker run -d --restart=unless-stopped --name "$NAME" --workdir /app --add-host=host.docker.internal:host-gateway)
+[[ -n "$PORT" ]] && RUN+=(-p "$PORT")
 [[ -z "$ENV_FILE" ]] || RUN+=(--env-file "$ENV_FILE")
 for volume in ${VOLUMES[@]+"${VOLUMES[@]}"}; do RUN+=(--volume "$volume"); done
 if [[ -n "$AGENT_BACKEND" ]]; then

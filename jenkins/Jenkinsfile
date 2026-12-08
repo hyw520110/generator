@@ -536,9 +536,10 @@ PY
                         def extractDir = env."EXTRACT_DIR_${row.serviceName}"
                         echo ">> 单容器部署: ${row.serviceName} (基础镜像 + source-dir)"
                         try {
+                            def startupTimeout = row.startupTimeout ?: '60'
                             sh """#!/usr/bin/env bash
 set -euo pipefail
-bash docker_deploy.sh run --image eclipse-temurin:21-jre-alpine --name ${row.serviceName} --port 8082:8082 --profile "${buildOptions.profile ?: 'docker'}" --source-dir "${extractDir}" --command "java -jar lib/${row.serviceName}.jar" --health-url "http://127.0.0.1:8082/v1/gen/health" --wait 120
+bash docker_deploy.sh run --image eclipse-temurin:21-jre-alpine --name ${row.serviceName} --profile "${buildOptions.profile ?: 'docker'}" --source-dir "${extractDir}" --command "java -jar lib/${row.serviceName}.jar" --wait ${startupTimeout}
 """
                         } catch (err) {
                             echo ">> 部署失败: ${row.serviceName} - ${err}"

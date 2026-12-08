@@ -322,7 +322,7 @@ def sort_modules():
     read(root, {})
     services = {}
     for row in rows:
-        if len(row) != 4 or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', row[2]): raise ValueError('服务清单格式无效')
+        if len(row) < 4 or len(row) > 5 or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', row[2]): raise ValueError('服务清单格式无效')
         folder = (root / row[1]).resolve()
         if folder not in models or row[2] in services: raise ValueError('服务清单模块不存在或名称重复')
         services[row[2]] = (folder, row)

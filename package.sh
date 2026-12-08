@@ -253,6 +253,7 @@ trap 'exit 143' TERM
 parse_arguments() {
     local dry_run=false
     local list_modules=false
+    local list_changed=false
     local generate_dep_file=false
     local output_format=""
     local show_help=false
@@ -359,6 +360,10 @@ parse_arguments() {
                 list_modules=true
                 shift
                 ;;
+            --list-changed)
+                list_changed=true
+                shift
+                ;;
             --gen-deps)
                 generate_dep_file=true
                 shift
@@ -395,6 +400,22 @@ parse_arguments() {
     
     if [[ "$list_modules" == true ]]; then
         list_available_modules "$output_format"
+        exit 0
+    fi
+
+    if [[ "$list_changed" == true ]]; then
+        detect_changed_modules
+        if [ "${#DYNAMIC_CHANGED_MODULES[@]}" -gt 0 ]; then
+            # Output changed modules as TSV (reuse collect_deployable_module_rows)
+            collect_deployable_module_rows | while IFS=$'\t' read -r order module_path service_name helm_key startup_timeout; do
+                for changed in "${DYNAMIC_CHANGED_MODULES[@]}"; do
+                    if [ "$module_path" = "$changed" ] || [ "$service_name" = "$changed" ]; then
+                        printf '%s\t%s\t%s\t%s\t%s\n' "$order" "$module_path" "$service_name" "$helm_key" "${startup_timeout:-60}"
+                        break
+                    fi
+                done
+            done
+        fi
         exit 0
     fi
 

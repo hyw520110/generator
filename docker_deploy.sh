@@ -216,12 +216,20 @@ RUN+=("$IMAGE")
 if "${RUN[@]}"; then
     if [[ -n "$SOURCE_DIR" && -d "$SOURCE_DIR" ]]; then
         if [[ -n "$FILES_FILE" ]]; then
-            # 增量模式：只 cp 清单中变化的文件（目录级全量 docker cp 的替代）
+            # 增量模式：新容器刚创建，jar 缺失会处于重启循环（docker exec 不可用），
+            # 且单文件 docker cp 到不存在的父目录会失败。
+            # 先在宿主侧按相对路径组装暂存目录，再单次目录级 docker cp
+            # （目录级 cp 会创建 /app 及子目录，对已停止容器同样可用）
+            staging="${TMPDIR:-/tmp}/deploy-files-$$"
+            rm -rf "$staging"
+            mkdir -p "$staging" || { error '创建增量暂存目录失败'; exit 1; }
             while IFS= read -r rel; do
                 [[ -n "$rel" ]] || continue
-                docker exec "$NAME" mkdir -p "/app/$(dirname "$rel")" >/dev/null 2>&1 || true
-                docker cp "$SOURCE_DIR/$rel" "$NAME:/app/$rel" >/dev/null 2>&1 || { error "复制文件失败: $rel"; exit 1; }
+                mkdir -p "$staging/$(dirname "$rel")" || { error "创建暂存目录失败: $rel"; exit 1; }
+                cp "$SOURCE_DIR/$rel" "$staging/$rel" || { error "暂存文件失败: $rel"; exit 1; }
             done < "$FILES_FILE"
+            docker cp "$staging/." "$NAME:/app/" >/dev/null 2>&1 || { error '增量复制到容器失败'; exit 1; }
+            rm -rf "$staging"
         else
             docker cp "$SOURCE_DIR/." "$NAME:/app/" >/dev/null 2>&1 || true
         fi

@@ -627,7 +627,7 @@ printf '%s' "$HARBOR_PASSWORD" | docker login -u "$HARBOR_USER" --password-stdin
 
                         echo ">> 正在为 [${row.serviceName}] 构建镜像: ${fullImageName}"
 
-                        def jarSource = sh(returnStdout: true, script: "find ${row.modulePath}/target -name '-*-bin.tar.gz' -type f | head -1").trim()
+                        def jarSource = sh(returnStdout: true, script: "find ${row.modulePath}/target -name '*-bin.tar.gz' -type f | head -1").trim()
 if (!jarSource) error "未找到 ${row.modulePath}/target/*-bin.tar.gz，请先执行 package.sh 构建"
 echo "制品: ${jarSource}"
 sh "DOCKER_BUILDKIT=0 docker build -f ${helpers.shellQuote(env.DOCKERFILE_PATH)} --build-arg MODULE=${helpers.shellQuote(row.modulePath)} --build-arg JAR_SOURCE=${helpers.shellQuote(jarSource)} --build-arg JAR_NAME=${helpers.shellQuote(row.serviceName)} -t ${helpers.shellQuote(fullImageName)} ."

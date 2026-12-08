@@ -3,7 +3,7 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MODE="${1:-help}"; [[ $# -eq 0 ]] || shift
-DRY_RUN=false IMAGE="" NAME="" PORT="8080:8080" JVM="" PROFILE="" NETWORK=""
+DRY_RUN=false IMAGE="" NAME="" PORT="8080:8080" JVM="" PROFILE="" NETWORK="" SOURCE_DIR=""
 AGENT_NAME="" AGENT_BACKEND="" DIRECTORY="$SCRIPT_DIR" ACTION=up
 AGENT_JAR="${CONTAINER_SKYWALKING_AGENT_JAR:-/opt/skywalking-agent/skywalking-agent.jar}"
 HEALTH_URL="" WAIT_SECONDS=60 PURGE=false ENV_FILE=""
@@ -36,14 +36,14 @@ case "$MODE" in
 esac
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --image|--name|--port|--jvm|--profile|--env-file|--volume|--health-url|--wait|--dir|--agent-jar|--agent-name|--agent-backend|--network)
+        --image|--name|--port|--jvm|--profile|--env-file|--volume|--health-url|--wait|--dir|--agent-jar|--agent-name|--agent-backend|--network|--source-dir)
             [[ $# -ge 2 && -n "$2" ]] || { error "参数 $1 缺少值"; exit 1; }
             case "$1" in
                 --image) IMAGE="$2" ;; --name) NAME="$2" ;; --port) PORT="$2" ;;
                 --jvm) JVM="$2" ;; --profile) PROFILE="$2" ;; --env-file) ENV_FILE="$2" ;;
                 --volume) VOLUMES+=("$2") ;; --health-url) HEALTH_URL="$2" ;;
                 --wait) WAIT_SECONDS="$2" ;; --dir) DIRECTORY="$2" ;;
-                --agent-jar) AGENT_JAR="$2" ;; --agent-name) AGENT_NAME="$2" ;; --agent-backend) AGENT_BACKEND="$2" ;; --network) NETWORK="$2" ;;
+                --agent-jar) AGENT_JAR="$2" ;; --agent-name) AGENT_NAME="$2" ;; --agent-backend) AGENT_BACKEND="$2" ;; --network) NETWORK="$2" ;; --source-dir) SOURCE_DIR="$2" ;;
             esac
             shift 2 ;;
         --dry-run) DRY_RUN=true; shift ;;
@@ -163,7 +163,11 @@ fi
 [[ -z "$JVM" ]] || RUN+=(-e "JAVA_TOOL_OPTIONS=$JVM")
 [[ -z "$PROFILE" ]] || RUN+=(-e "SPRING_PROFILES_ACTIVE=$PROFILE")
 RUN+=("$IMAGE")
-if "${RUN[@]}" && wait_container "$NAME"; then
+if "${RUN[@]}"; then
+    if [[ -n "$SOURCE_DIR" && -d "$SOURCE_DIR" ]]; then
+        docker cp "$SOURCE_DIR/." "$NAME:/app/" >/dev/null 2>&1 || true
+    fi
+    if wait_container "$NAME"; then
     PUBLISHED=true
     [[ -z "$OLD_NAME" ]] || docker rm "$OLD_NAME" >/dev/null || error '发布已成功，旧容器保留待清理'
     printf '容器发布成功: %s\n' "$NAME"

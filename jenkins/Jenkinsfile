@@ -552,16 +552,11 @@ PY
                         echo ">> 单容器部署: ${svc} (基础镜像 + source-dir)"
                         try {
                             def startupTimeout = row.startupTimeout ?: '60'
-                            // 增量发布：拉取容器内旧清单，与新构建清单对比，只发布变化文件
-                            sh "docker cp ${svc}:/app/.deploy-files.manifest ./old-manifest-${svc} 2>/dev/null || true"
-                            sh "bash gen_manifest.sh --dir ${extractDir} --service-name ${svc} > new-manifest-${svc}"
-                            sh "bash gen_manifest.sh --diff ./old-manifest-${svc} new-manifest-${svc} > changed-${svc}.files 2>/dev/null || true"
-                            def changed = fileExists("changed-${svc}.files") ? readFile("changed-${svc}.files").trim() : ''
-                            def filesArg = changed ? " --files-file changed-${svc}.files" : ''
-                            echo ">> 增量文件: ${changed ?: '全量（首次部署或无变化清单）'}"
+                            // 容器每次从基础镜像全新创建，/app 为空：必须全量复制，
+                            // 文件级增量只适用于目标保留历史文件的主机部署（deploy.sh）。
                             sh """#!/usr/bin/env bash
 set -euo pipefail
-bash docker_deploy.sh run --image eclipse-temurin:21-jre-alpine --name ${svc} --profile "${buildOptions.profile ?: 'docker'}" --source-dir "${extractDir}" --command "java -jar lib/${svc}.jar" --wait ${startupTimeout} --manifest new-manifest-${svc}${filesArg}
+bash docker_deploy.sh run --image eclipse-temurin:21-jre-alpine --name ${svc} --profile "${buildOptions.profile ?: 'docker'}" --source-dir "${extractDir}" --command "java -jar lib/${svc}.jar" --wait ${startupTimeout}
 """
                         } catch (err) {
                             echo ">> 部署失败: ${svc} - ${err}"
